@@ -1,0 +1,7 @@
+2026-02-26 13:50:51 | INFO     | NewsAnalyzer    | NewsAnalyzer v2.0 khởi tạo (đa nguồn: Finnhub + AlphaVantage + MarketAux).
+2026-02-26 13:50:51 | INFO     | TechnicalAnalyzer | TechnicalAnalyzer v2.0 | XAUUSD | Entry: H1 | HTF: H4
+2026-02-26 13:50:51 | INFO     | RiskManager     | RiskManager v2.0 | Risk: 2.0%/lệnh | Max lệnh: 2 | Session filter: ON
+2026-02-26 13:50:51 | INFO     | TradingBot      | TradingBot v1.0.0 khởi tạo | Symbol: XAUUSD
+2026-02-26 13:50:51 | CRITICAL | TradeExecutor   | ❌ MetaTrader5 chưa cài! Chạy: pip install MetaTrader5
+2026-02-26 13:50:51 | CRITICAL | TradingBot      | Không thể kết nối MT5. Bot dừng.
+2026-02-26 13:50:51 | ERROR    | Notifier        | ERROR | Không thể kết nối MT5 terminal!

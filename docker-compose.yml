@@ -1,0 +1,69 @@
+# ╔══════════════════════════════════════════════════════════════╗
+# ║     DOCKER COMPOSE: MT5 Trading Bot (macOS Apple Silicon)  ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# CÁCH DÙNG:
+#   Build (lần đầu):  docker compose build        (~15-30 phút)
+#   Chạy bot:          docker compose up -d
+#   Xem log:           docker compose logs -f
+#   Dừng bot:          docker compose down
+#   Restart:           docker compose restart
+
+services:
+  mt5bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # ⚠️ BUỘC x86_64 — Wine + MT5 không chạy trên ARM
+    platform: linux/amd64
+    container_name: mt5-trading-bot
+    restart: unless-stopped
+
+    environment:
+      - DISPLAY=:99
+      - WINEDEBUG=-all
+      - TZ=Asia/Ho_Chi_Minh
+
+    # Mount code từ host (sửa config → restart, không cần rebuild)
+    volumes:
+      - ./config.py:/app/config.py:ro
+      - ./main.py:/app/main.py:ro
+      - ./news_analyzer.py:/app/news_analyzer.py:ro
+      - ./technical_analyzer.py:/app/technical_analyzer.py:ro
+      - ./risk_manager.py:/app/risk_manager.py:ro
+      - ./trade_executor.py:/app/trade_executor.py:ro
+      - ./trade_monitor.py:/app/trade_monitor.py:ro
+      - ./notifier.py:/app/notifier.py:ro
+      - ./logger.py:/app/logger.py:ro
+      - ./logs:/app/logs
+      # Persist Wine data (giữ MT5 login giữa các lần restart)
+      - wine_data:/root/.wine
+
+    # MT5 dùng shared memory
+    shm_size: "2gb"
+
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+        reservations:
+          memory: 2G
+          cpus: "1.0"
+
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "python"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s # Cho MT5 khởi động lâu hơn trên emulation
+
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+volumes:
+  wine_data:
+    driver: local

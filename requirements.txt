@@ -1,0 +1,17 @@
+# ─── THƯ VIỆN CẦN THIẾT CHO MT5 TRADING BOT v2.0 ─────────────────────────────
+# Cài đặt: pip install -r requirements.txt
+# Lưu ý: MetaTrader5 CHỈ chạy trên Windows (trên Mac chỉ cài được các lib còn lại)
+
+# ── MetaTrader 5 (chỉ Windows) ────────────────────────────────────────────────
+MetaTrader5>=5.0.45
+
+# ── Xử lý dữ liệu & chỉ báo kỹ thuật ───────────────────────────────────────
+pandas>=2.0.0
+numpy>=1.24.0
+
+# ── HTTP Client (API calls: Finnhub, AlphaVantage, MarketAux, Telegram) ─────
+requests>=2.31.0
+
+# ── Tiện ích ──────────────────────────────────────────────────────────────────
+python-dateutil>=2.8.2
+pytz>=2023.3

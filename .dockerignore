@@ -1,0 +1,20 @@
+# Docker files
+.DS_Store
+*.pyc
+__pycache__/
+.git/
+.gitignore
+.env
+
+# Logs (sẽ mount bằng volume)
+logs/*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Artifacts
+*.md
+!requirements.txt
