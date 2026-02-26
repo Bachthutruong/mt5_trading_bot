@@ -13,6 +13,12 @@ echo "╔═══════════════════════�
 echo "║  MT5 Trading Bot — Cài đặt VPS                     ║"
 echo "╚══════════════════════════════════════════════════════╝"
 
+# ─── 0. DỌN DẸP LỖI CŨ ───────────────────────────────────────────────────────
+echo ""
+echo "🧹 [0/7] Dọn dẹp cấu hình lỗi cũ (nếu có)..."
+rm -f /etc/apt/sources.list.d/winehq*.sources 2>/dev/null || true
+rm -f /etc/apt/keyrings/winehq*.key 2>/dev/null || true
+
 # ─── 1. CẬP NHẬT HỆ THỐNG ────────────────────────────────────────────────────
 echo ""
 echo "📦 [1/7] Cập nhật hệ thống..."
@@ -25,26 +31,17 @@ apt-get install -y wget curl gnupg2 software-properties-common \
 echo ""
 echo "🍷 [2/7] Cài đặt Wine..."
 
+# Xóa repo WineHQ cũ bị lỗi (nếu có từ lần chạy trước)
+rm -f /etc/apt/sources.list.d/winehq*.sources 2>/dev/null || true
+rm -f /etc/apt/keyrings/winehq*.key 2>/dev/null || true
+
 # Kiểm tra nếu Wine đã cài
 if command -v wine &>/dev/null; then
     echo "   Wine đã có: $(wine --version)"
 else
+    # Cài Wine trực tiếp từ repo mặc định của Ubuntu (an toàn và tương thích nhất)
     dpkg --add-architecture i386
-    mkdir -pm755 /etc/apt/keyrings 2>/dev/null || true
-    wget -q -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key
-
-    # Detect Ubuntu version
-    UBUNTU_CODENAME=$(lsb_release -cs 2>/dev/null || echo "jammy")
-    echo "   Ubuntu codename: $UBUNTU_CODENAME"
-
-    # Thử tải sources cho đúng version, fallback về jammy
-    wget -q -NP /etc/apt/sources.list.d/ \
-        "https://dl.winehq.org/wine-builds/ubuntu/dists/${UBUNTU_CODENAME}/winehq-${UBUNTU_CODENAME}.sources" 2>/dev/null \
-    || wget -q -NP /etc/apt/sources.list.d/ \
-        "https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources"
-
-    apt-get update
-    apt-get install -y --install-recommends winehq-stable || \
+    apt-get update -y
     apt-get install -y wine wine32 wine64
     echo "   ✅ Wine cài xong: $(wine --version)"
 fi
