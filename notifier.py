@@ -44,38 +44,63 @@ class Notifier:
         lot_size: float, risk_amount: float,
         sentiment_score: float, tech_confirmations: int,
         total_score: int = 0, source_scores: dict = None,
+        # v3.0 mới
+        news_strength: str = "NEUTRAL",
+        sentiment_trend: str = "STABLE",
+        contradiction: bool = False,
+        bb_squeeze: bool = False,
+        market_structure: str = "NEUTRAL",
+        divergence_type: str = "NEUTRAL",
+        adx_value: float = 0.0,
+        willr_value: float = -50.0,
+        volume_signal: str = "NORMAL",
     ):
-        """Thông báo BẮT BUỘC trước khi đặt lệnh."""
+        """Thông báo BẮT BUỘC trước khi đặt lệnh (v3.0 — đầy đủ thông tin)."""
         source_scores = source_scores or {}
         rr = abs(tp_price - entry_price) / abs(sl_price - entry_price) if sl_price != entry_price else 0
         time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         emoji_action = "🟢 BUY" if action == "BUY" else "🔴 SELL"
 
+        trend_icons = {"IMPROVING": "↗", "STABLE": "→", "DETERIORATING": "↘"}
+        trend_icon  = trend_icons.get(sentiment_trend, "→")
+        warn_str    = " ⚠️ MÂU THUẪN" if contradiction else ""
+        squeeze_str = " ⚡ BB-SQUEEZE" if bb_squeeze else ""
+
         # Console
         console = f"""
 ╔══════════════════════════════════════════════════════╗
-║  🚨 THÔNG BÁO VÀO LỆNH  [{time_str}]      
+║  🚨 THÔNG BÁO VÀO LỆNH  [{time_str}]
 ╠══════════════════════════════════════════════════════╣
 ║  Cặp:    {SYMBOL}  |  Hành động: {emoji_action}
 ║  Giá:    {entry_price:<10.2f}  SL: {sl_price:<10.2f}  TP: {tp_price:<10.2f}
 ║  Lot:    {lot_size:.2f}     |  Rủi ro: ${risk_amount:.2f}  |  R:R = 1:{rr:.2f}
 ╠══════════════════════════════════════════════════════╣
-║  📊 ĐIỂM KỸ THUẬT: {total_score}/100  ({tech_confirmations}/5 xác nhận)
+║  📊 KỸ THUẬT: {total_score}/100  ({tech_confirmations}/9 xác nhận)
+║  ADX={adx_value:.1f} | WillR={willr_value:.1f} | Vol={volume_signal} | MS={market_structure}
+║  Div={divergence_type}{squeeze_str}
 ║  {self._short(tech_summary, 52)}
 ╠══════════════════════════════════════════════════════╣
-║  📰 TÂM LÝ (Score: {sentiment_score:+.2f})
+║  📰 TÂM LÝ: {news_strength} (Score:{sentiment_score:+.2f}) {trend_icon}{warn_str}
 ║  {self._short(news_summary, 52)}
 ╚══════════════════════════════════════════════════════╝"""
         print(console)
         self.logger.info(
             f"PRE-TRADE | {SYMBOL} {action} | Score: {total_score}/100 | "
-            f"Senti: {sentiment_score:+.2f} | SL: {sl_price:.2f} | TP: {tp_price:.2f} | Lot: {lot_size}"
+            f"Senti: {sentiment_score:+.2f} ({news_strength}) | "
+            f"ADX={adx_value:.1f} | WillR={willr_value:.1f} | "
+            f"SL: {sl_price:.2f} | TP: {tp_price:.2f} | Lot: {lot_size}"
         )
 
         # Telegram
         if self._ready:
             src_str = " | ".join(f"{k.upper()[:2]}:{v:+.2f}" for k, v in source_scores.items()
                                  if k != "composite") if source_scores else "N/A"
+            extras = []
+            if bb_squeeze:     extras.append("⚡ BB Squeeze")
+            if contradiction:  extras.append("⚠️ Mâu thuẫn nguồn tin")
+            if divergence_type != "NEUTRAL": extras.append(f"📐 Phân kỳ RSI ({divergence_type})")
+            extras_str = " | ".join(extras) if extras else "Không có cảnh báo"
+
             tg_msg = (
                 f"{'🟢' if action == 'BUY' else '🔴'} <b>TÍN HIỆU {action} — {SYMBOL}</b>\n"
                 f"⏰ <code>{time_str}</code>\n"
@@ -87,12 +112,18 @@ class Notifier:
                 f"💰 <b>Rủi ro:</b>      <code>${risk_amount:.2f}</code>\n"
                 f"⚖️ <b>R:R Ratio:</b>   <code>1:{rr:.2f}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📊 <b>Điểm kỹ thuật: {total_score}/100</b> ({tech_confirmations}/5 xác nhận)\n"
+                f"📊 <b>Điểm kỹ thuật: {total_score}/100</b> ({tech_confirmations}/9 xác nhận)\n"
+                f"ADX: <code>{adx_value:.1f}</code> | "
+                f"WillR: <code>{willr_value:.1f}</code> | "
+                f"Vol: <code>{volume_signal}</code> | "
+                f"MS: <code>{market_structure}</code>\n"
                 f"<code>{self._short(tech_summary, 200)}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"📰 <b>Tâm lý tin tức (Score:{sentiment_score:+.2f})</b>\n"
+                f"📰 <b>Tâm lý: {news_strength} {trend_icon}</b> (Score: {sentiment_score:+.2f})\n"
                 f"Nguồn: {src_str}\n"
-                f"<code>{self._short(news_summary, 200)}</code>"
+                f"<code>{self._short(news_summary, 200)}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"ℹ️ {extras_str}"
             )
             self._send(tg_msg)
 
@@ -238,13 +269,15 @@ class Notifier:
 
     def notify_bot_started(self):
         msg = (
-            f"🤖 <b>MT5 BOT v2.0 ĐÃ KHỞI ĐỘNG</b>\n"
+            f"🤖 <b>MT5 BOT v3.0 ĐÃ KHỞI ĐỘNG</b>\n"
             f"📌 Symbol: <code>{SYMBOL}</code>\n"
             f"⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"✅ Multi-source news | 5 indicators | Trailing Stop | Close alerts"
+            f"✅ 3-nguồn tin | 9 chỉ báo (RSI+MACD+EMA+BB+Stoch+ADX+WillR+Vol+MS)\n"
+            f"✅ Time-decay news | Sentiment momentum | Divergence detection\n"
+            f"✅ 12 mẫu nến | Fibonacci | BB Squeeze | Trailing Stop"
         )
-        print(f"\n🤖 BOT MT5 v2.0 ĐÃ KHỞI ĐỘNG | {SYMBOL}")
-        self.logger.info("BOT STARTED v2.0")
+        print(f"\n🤖 BOT MT5 v3.0 ĐÃ KHỞI ĐỘNG | {SYMBOL}")
+        self.logger.info("BOT STARTED v3.0")
         if self._ready:
             self._send(msg)
 

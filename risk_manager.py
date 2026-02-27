@@ -170,8 +170,10 @@ class RiskManager:
             spread = round((tick.ask - tick.bid) / sym.point, 1)
 
         # Spread tối đa cho phép:
-        # XAUUSD bình thường 20-50 pts, biến động 50-150, nguy hiểm >150
-        max_spread = 150
+        # XAUUSD bình thường 20-50 pts, biến động 50-150.
+        # BTCUSD có spread rộng hơn nhiều (thường 1000-2500 pts).
+        max_spread = 2500 if SYMBOL == "BTCUSD" else 150
+        
         if spread > max_spread:
             return PreTradeCheck(
                 False,

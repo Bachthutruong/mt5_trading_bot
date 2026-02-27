@@ -156,6 +156,7 @@ else:
         TIMEFRAME_M1: "1m", TIMEFRAME_M5: "5m", TIMEFRAME_M15: "15m",
         TIMEFRAME_M30: "30m", TIMEFRAME_H1: "1h", TIMEFRAME_H4: "4h",
         TIMEFRAME_D1: "1d", TIMEFRAME_W1: "1w", TIMEFRAME_MN1: "1mn",
+        1: "1m", 5: "5m", 15: "15m", 30: "30m", 60: "1h", 240: "4h", 1440: "1d", 10080: "1w", 43200: "1mn",
     }
 
     # ── Data Classes ──────────────────────────────────────────────────────
@@ -196,13 +197,16 @@ else:
 
     # ── MetaAPI Client ────────────────────────────────────────────────────
     class _Client:
-        BASE = "https://mt-client-api-v1.agiliumtrade.agiliumtrade.ai"
+        # URL của REST API Client thay đổi tùy vào region của server MT5
+        # Ví dụ: v1.london.agiliumtrade.ai, hoặc v1.new-york.agiliumtrade.ai
+        BASE_TMPL = "https://mt-client-api-v1.{region}.agiliumtrade.ai"
         PROV = "https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai"
 
         def __init__(self):
             self._token = ""; self._aid = ""; self._ok = False
             self._s = requests.Session(); self._err = (0, "")
             self._acct = None; self._sym_cache = {}
+            self.BASE = ""
 
         def _h(self):
             return {"auth-token": self._token, "Content-Type": "application/json"}
@@ -221,9 +225,17 @@ else:
         def init(self, token, aid):
             self._token = token; self._aid = aid
             logger.info(f"Kết nối MetaAPI: {aid[:8]}...")
+            
+            # 1. Lấy thông tin tài khoản (để lấy region)
             acc = self._api("GET", f"{self.PROV}/users/current/accounts/{aid}")
             if not acc:
                 return False
+                
+            region = acc.get("region", "agiliumtrade")
+            self.BASE = self.BASE_TMPL.format(region=region)
+            logger.info(f"Region: {region} | Client API: {self.BASE}")
+
+            # 2. Triển khai tài khoản nếu chưa được deploy
             if acc.get("state") != "DEPLOYED":
                 logger.info("Deploy account...")
                 r = self._api("POST", f"{self.PROV}/users/current/accounts/{aid}/deploy")
@@ -231,6 +243,8 @@ else:
                     logger.error("MetaAPI yêu cầu nạp tiền: https://app.metaapi.cloud/billing")
                     return False
                 time.sleep(5)
+                
+            # 3. Chờ trạng thái tài khoản chuyển sang kết nối broker
             logger.info("Chờ kết nối broker (120s)...")
             for i in range(24):
                 d = self._api("GET", f"{self.BASE}/users/current/accounts/{aid}/account-information", t=15)
@@ -277,8 +291,23 @@ else:
         def candles(self, symbol, tf, start, count):
             if not self._ok: return None
             tf_s = _TF_TO_METAAPI.get(tf, "1h")
-            url = f"{self.BASE}/users/current/accounts/{self._aid}/historical-market-data/symbols/{symbol}/timeframes/{tf_s}/candles"
-            d = self._api("GET", url, t=30)
+            
+            # Khởi tạo url historical data từ host client API
+            # Ví dụ v1.london.agiliumtrade.ai -> mt-market-data-client-api-v1.london.agiliumtrade.ai
+            market_base = self.BASE.replace("mt-client-api", "mt-market-data-client-api")
+            url = f"{market_base}/users/current/accounts/{self._aid}/historical-market-data/symbols/{symbol}/timeframes/{tf_s}/candles"
+            
+            try:
+                # Historical market data API có thể cần chờ synchronization
+                d = self._api("GET", url, t=45)
+                # Lỗi 404 có thể do chưa sub market data, thử lại query param
+                if not d and self._err[0] == 404:
+                    url += "?limit=1000"
+                    d = self._api("GET", url, t=45)
+            except Exception as e:
+                logger.error(f"Lỗi lấy candles: {e}")
+                return None
+                
             if not d or not isinstance(d, list): return None
             recs = []
             for c in d[-count:]:
@@ -287,6 +316,7 @@ else:
                     try: ts = int(datetime.fromisoformat(t_val.replace("Z","+00:00")).timestamp())
                     except: ts = 0
                 else: ts = int(t_val)
+                # MetaAPI format: {"time": "...", "open": 0, "high": 0, "low": 0, "close": 0, "tickVolume": 0}
                 recs.append((ts, c.get("open",0), c.get("high",0), c.get("low",0),
                     c.get("close",0), c.get("tickVolume", c.get("volume",0)), 0,
                     c.get("volume", c.get("tickVolume",0))))
@@ -319,11 +349,17 @@ else:
             ds = []
             for x in d:
                 et = x.get("entryType","")
+                reason_str = x.get("reason", "")
+                deal_reason = DEAL_REASON_CLIENT
+                if "TP" in reason_str: deal_reason = DEAL_REASON_TP
+                elif "SL" in reason_str: deal_reason = DEAL_REASON_SL
+                
+                total_profit = x.get("profit",0) + x.get("commission",0) + x.get("swap",0)
                 ds.append(_Deal(ticket=int(x.get("id",0)), order=int(x.get("orderId",0)),
                     position_id=int(x.get("positionId",x.get("id",0))),
                     entry=DEAL_ENTRY_OUT if "OUT" in et.upper() else DEAL_ENTRY_IN,
                     price=x.get("price",0), volume=x.get("volume",0),
-                    profit=x.get("profit",0), symbol=x.get("symbol","")))
+                    profit=total_profit, symbol=x.get("symbol",""), reason=deal_reason))
             return ds if ds else None
 
         def trade(self, req):
@@ -345,8 +381,9 @@ else:
                 return _OrderResult(retcode=-2, comment="Bad action")
             r = self._api("POST", url, data=td, t=30)
             if r is not None:
+                oid = r.get("orderId") or r.get("positionId") or r.get("dealId") or r.get("id") or 0
                 return _OrderResult(retcode=TRADE_RETCODE_DONE,
-                    order=int(r.get("orderId",0)), price=r.get("openPrice",0))
+                    order=int(oid), price=r.get("openPrice",0))
             return _OrderResult(retcode=self._err[0], comment=self._err[1])
 
     _c = _Client()

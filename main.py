@@ -178,12 +178,9 @@ class TradingBot:
             self.notifier.notify_signal_skipped(news.blackout_reason)
             return
 
-        # Tin tức NEUTRAL → bỏ qua
+        # Không còn bỏ qua tin tức NEUTRAL nữa (chuyển sang ưu tiên kỹ thuật)
         if news.direction == "NEUTRAL":
-            self.notifier.notify_signal_skipped(
-                f"Tin tức NEUTRAL (Score: {news.sentiment_score:+.3f}, cần ≥ {self.min_sentiment})"
-            )
-            return
+            self.logger.info("   → Tin tức NEUTRAL: Cho phép vào lệnh theo PTCB (Kỹ thuật)")
 
         # ── BƯỚC 2: Phân tích kỹ thuật 5 chỉ báo + HTF ──────────────────────
         self.logger.info("📊 [2/8] Phân tích kỹ thuật (RSI/MACD/EMA/BB/Stoch + HTF + Pattern)...")
@@ -249,6 +246,16 @@ class TradingBot:
             tech_confirmations=tech.confirmations,
             total_score=tech.total_score,
             source_scores=news.source_scores,
+            # v3.0: thông tin bổ sung
+            news_strength=getattr(news, "news_strength", "NEUTRAL"),
+            sentiment_trend=getattr(news, "sentiment_trend", "STABLE"),
+            contradiction=getattr(news, "contradiction", False),
+            bb_squeeze=getattr(tech, "bb_squeeze", False),
+            market_structure=getattr(tech, "market_structure", "NEUTRAL"),
+            divergence_type=getattr(tech, "divergence_type", "NEUTRAL"),
+            adx_value=getattr(tech, "adx_value", 0.0),
+            willr_value=getattr(tech, "willr_value", -50.0),
+            volume_signal=getattr(tech, "volume_signal", "NORMAL"),
         )
 
         # ── BƯỚC 8: THỰC THI LỆNH ────────────────────────────────────────────
@@ -298,41 +305,70 @@ class TradingBot:
 
     def _consensus(self, news, tech) -> Optional[str]:
         """
-        3 điều kiện:
-        1. Tin tức và kỹ thuật cùng hướng
-        2. Ít nhất 3/5 chỉ báo xác nhận
-        3. Score kỹ thuật ≥ 60/100
+        Đồng thuận v3.0 — 5 điều kiện:
+        1. Tin tức và kỹ thuật KHÔNG xung đột
+        2. Tối thiểu min_confirmations/9 chỉ báo xác nhận
+        3. Score kỹ thuật ≥ min_total_score/100
+        4. Nếu có mâu thuẫn nguồn tin → yêu cầu score cao hơn
+        5. STRONG_BULLISH/BEARISH news → giảm ngưỡng kỹ thuật (bonus)
         """
-        # Cùng hướng?
-        if news.direction != tech.direction:
+        # ── 1. Kiểm tra xung đột hướng ────────────────────────────────────────
+        if (news.direction != "NEUTRAL" and tech.direction != "NEUTRAL" and
+                news.direction != tech.direction):
             self.notifier.notify_signal_skipped(
-                f"Không đồng thuận: Tin={news.direction} vs Tech={tech.direction}"
+                f"Xung đột: Tin={news.direction} vs Tech={tech.direction}"
             )
             return None
 
-        d = news.direction
+        # Nếu Tin tức NEUTRAL → ưu tiên kỹ thuật
+        d = tech.direction if tech.direction != "NEUTRAL" else news.direction
 
-        # Đủ xác nhận?
+        if d == "NEUTRAL":
+            self.notifier.notify_signal_skipped("Không có tín hiệu rõ ràng")
+            return None
+
+        # ── 2. Đủ xác nhận chỉ báo ────────────────────────────────────────────
         if tech.confirmations < self.min_confirmations:
             self.notifier.notify_signal_skipped(
                 f"Chỉ {tech.confirmations}/{self.min_confirmations} chỉ báo xác nhận {d}"
             )
             return None
 
-        # Score đủ cao?
-        if tech.total_score < self.min_total_score:
+        # ── 3. Điều chỉnh ngưỡng score theo news strength ────────────────────
+        score_threshold = self.min_total_score
+        news_strength   = getattr(news, "news_strength", "NEUTRAL")
+        sentiment_trend = getattr(news, "sentiment_trend", "STABLE")
+        contradiction   = getattr(news, "contradiction", False)
+
+        # Nếu tín hiệu tin tức rất mạnh và cùng hướng → giảm ngưỡng 5 điểm
+        if news_strength in ("STRONG_BULLISH", "STRONG_BEARISH"):
+            news_dir = "BUY" if news_strength == "STRONG_BULLISH" else "SELL"
+            if news_dir == d:
+                score_threshold = max(40, score_threshold - 5)
+                self.logger.info(f"   ✨ News strength {news_strength} → giảm ngưỡng xuống {score_threshold}")
+
+        # Nếu tín hiệu tin tức đang cải thiện/xấu đi theo đúng hướng
+        if (sentiment_trend == "IMPROVING" and d == "BUY") or \
+           (sentiment_trend == "DETERIORATING" and d == "SELL"):
+            score_threshold = max(40, score_threshold - 3)
+            self.logger.info(f"   📈 Sentiment trend {sentiment_trend} → giảm ngưỡng xuống {score_threshold}")
+
+        # Nếu có mâu thuẫn nguồn tin → tăng ngưỡng 5 điểm (cần xác nhận mạnh hơn)
+        if contradiction:
+            score_threshold += 5
+            self.logger.info(f"   ⚠️ Contradiction detected → tăng ngưỡng lên {score_threshold}")
+
+        # ── 4. Kiểm tra score ────────────────────────────────────────────────
+        if tech.total_score < score_threshold:
             self.notifier.notify_signal_skipped(
-                f"Score kỹ thuật {tech.total_score}/{self.min_total_score} — chưa đủ mạnh"
+                f"Score {tech.total_score}/{score_threshold} — chưa đủ mạnh (ngưỡng điều chỉnh)"
             )
             return None
 
-        # Sentiment đủ mạnh?
-        if abs(news.sentiment_score) < self.min_sentiment:
-            self.notifier.notify_signal_skipped(
-                f"Sentiment quá yếu: {news.sentiment_score:+.3f} (cần ≥ {self.min_sentiment})"
-            )
-            return None
-
+        self.logger.info(
+            f"   ✅ Consensus: {d} | Score: {tech.total_score}/{score_threshold} | "
+            f"News: {news_strength} {sentiment_trend} | Contradiction: {contradiction}"
+        )
         return d
 
     # ─── COOLDOWN ─────────────────────────────────────────────────────────────

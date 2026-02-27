@@ -1,0 +1,17 @@
+#!/usr/bin/expect -f
+set password "Vuduybach2909@"
+set timeout -1
+
+spawn scp config.py mt5_api.py news_analyzer.py technical_analyzer.py main.py root@72.62.76.54:/opt/mt5bot/
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+}
+expect eof
+
+spawn ssh root@72.62.76.54 "systemctl restart mt5bot@XAUUSD mt5bot@BTCUSD"
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+}
+expect eof

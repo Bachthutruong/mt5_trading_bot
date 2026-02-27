@@ -5,3 +5,5 @@
 2026-02-26 13:50:51 | CRITICAL | TradeExecutor   | ❌ MetaTrader5 chưa cài! Chạy: pip install MetaTrader5
 2026-02-26 13:50:51 | CRITICAL | TradingBot      | Không thể kết nối MT5. Bot dừng.
 2026-02-26 13:50:51 | ERROR    | Notifier        | ERROR | Không thể kết nối MT5 terminal!
+2026-02-27 14:00:10 | INFO     | NewsAnalyzer    | NewsAnalyzer v3.0 | Finnhub + AlphaVantage + MarketAux | Time-decay + Momentum + Contradiction detection
+2026-02-27 14:00:10 | INFO     | TechnicalAnalyzer | TechnicalAnalyzer v3.0 | XAUUSD | Entry: M1 | HTF: H1 | Chỉ báo: RSI+MACD+EMA+BB+Stoch+ADX+WillR+Volume+MarketStructure

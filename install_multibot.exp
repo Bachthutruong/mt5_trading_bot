@@ -1,0 +1,37 @@
+#!/usr/bin/expect -f
+set password "Vuduybach2909@"
+set timeout -1
+
+spawn ssh root@72.62.76.54 "cat << 'SYS' > /etc/systemd/system/mt5bot@.service
+\[Unit\]
+Description=MT5 Trading Bot (%i)
+After=network.target
+
+\[Service\]
+Type=simple
+User=root
+WorkingDirectory=/opt/mt5bot
+Environment=BOT_SYMBOL=%i
+ExecStartPre=/bin/sleep 2
+ExecStart=/opt/mt5bot/venv/bin/python /opt/mt5bot/main.py
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/mt5bot/logs/bot_%i_stdout.log
+StandardError=append:/opt/mt5bot/logs/bot_%i_stderr.log
+
+\[Install\]
+WantedBy=multi-user.target
+SYS
+systemctl daemon-reload
+systemctl stop mt5bot
+systemctl disable mt5bot
+systemctl enable mt5bot@XAUUSD
+systemctl enable mt5bot@BTCUSD
+systemctl restart mt5bot@XAUUSD
+systemctl restart mt5bot@BTCUSD
+"
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+}
+expect eof
