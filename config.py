@@ -5,13 +5,18 @@
 ╚══════════════════════════════════════════════════════════════╝
 """
 
-# ─── CẤU HÌNH MT5 ────────────────────────────────────────────────────────────
+# ─── CẤU HÌNH METAAPI (Cloud API — giải pháp chính) ───────────────────────────
+# MetaAPI: https://app.metaapi.cloud/billing → nạp tiền để kích hoạt
+METAAPI_CONFIG = {
+    "token": "eyJhbGciOiJSUzUxMiIsInR5cCI6IkpXVCJ9.eyJfaWQiOiI5ZjM5ZWZlZDNiNTBlYzFjMGNkOWM5OWQ0NWYyZTVhOCIsImFjY2Vzc1J1bGVzIjpbeyJpZCI6InRyYWRpbmctYWNjb3VudC1tYW5hZ2VtZW50LWFwaSIsIm1ldGhvZHMiOlsidHJhZGluZy1hY2NvdW50LW1hbmFnZW1lbnQtYXBpOnJlc3Q6cHVibGljOio6KiJdLCJyb2xlcyI6WyJyZWFkZXIiLCJ3cml0ZXIiXSwicmVzb3VyY2VzIjpbIio6JFVTRVJfSUQkOioiXX0seyJpZCI6Im1ldGFhcGktcmVzdC1hcGkiLCJtZXRob2RzIjpbIm1ldGFhcGktYXBpOnJlc3Q6cHVibGljOio6KiJdLCJyb2xlcyI6WyJyZWFkZXIiLCJ3cml0ZXIiXSwicmVzb3VyY2VzIjpbIio6JFVTRVJfSUQkOioiXX0seyJpZCI6Im1ldGFhcGktcnBjLWFwaSIsIm1ldGhvZHMiOlsibWV0YWFwaS1hcGk6d3M6cHVibGljOio6KiJdLCJyb2xlcyI6WyJyZWFkZXIiLCJ3cml0ZXIiXSwicmVzb3VyY2VzIjpbIio6JFVTRVJfSUQkOioiXX0seyJpZCI6Im1ldGFhcGktcmVhbC10aW1lLXN0cmVhbWluZy1hcGkiLCJtZXRob2RzIjpbIm1ldGFhcGktYXBpOndzOnB1YmxpYzoqOioiXSwicm9sZXMiOlsicmVhZGVyIiwid3JpdGVyIl0sInJlc291cmNlcyI6WyIqOiRVU0VSX0lEJDoqIl19LHsiaWQiOiJtZXRhc3RhdHMtYXBpIiwibWV0aG9kcyI6WyJtZXRhc3RhdHMtYXBpOnJlc3Q6cHVibGljOio6KiJdLCJyb2xlcyI6WyJyZWFkZXIiLCJ3cml0ZXIiXSwicmVzb3VyY2VzIjpbIio6JFVTRVJfSUQkOioiXX0seyJpZCI6InJpc2stbWFuYWdlbWVudC1hcGkiLCJtZXRob2RzIjpbInJpc2stbWFuYWdlbWVudC1hcGk6cmVzdDpwdWJsaWM6KjoqIl0sInJvbGVzIjpbInJlYWRlciIsIndyaXRlciJdLCJyZXNvdXJjZXMiOlsiKjokVVNFUl9JRCQ6KiJdfSx7ImlkIjoiY29weWZhY3RvcnktYXBpIiwibWV0aG9kcyI6WyJjb3B5ZmFjdG9yeS1hcGk6cmVzdDpwdWJsaWM6KjoqIl0sInJvbGVzIjpbInJlYWRlciIsIndyaXRlciJdLCJyZXNvdXJjZXMiOlsiKjokVVNFUl9JRCQ6KiJdfSx7ImlkIjoibXQtbWFuYWdlci1hcGkiLCJtZXRob2RzIjpbIm10LW1hbmFnZXItYXBpOnJlc3Q6ZGVhbGluZzoqOioiLCJtdC1tYW5hZ2VyLWFwaTpyZXN0OnB1YmxpYzoqOioiXSwicm9sZXMiOlsicmVhZGVyIiwid3JpdGVyIl0sInJlc291cmNlcyI6WyIqOiRVU0VSX0lEJDoqIl19LHsiaWQiOiJiaWxsaW5nLWFwaSIsIm1ldGhvZHMiOlsiYmlsbGluZy1hcGk6cmVzdDpwdWJsaWM6KjoqIl0sInJvbGVzIjpbInJlYWRlciJdLCJyZXNvdXJjZXMiOlsiKjokVVNFUl9JRCQ6KiJdfV0sImlnbm9yZVJhdGVMaW1pdHMiOmZhbHNlLCJ0b2tlbklkIjoiMjAyMTAyMTMiLCJpbXBlcnNvbmF0ZWQiOmZhbHNlLCJyZWFsVXNlcklkIjoiOWYzOWVmZWQzYjUwZWMxYzBjZDljOTlkNDVmMmU1YTgiLCJpYXQiOjE3NzIxMTUzMTh9.k2JYJAM_vv_HtOOjuZrK58OAj01kz5ZzhoH975epCLwNvVG77606qo-AzhdronjyM2NqKjAA2FJjBHb71FOHabccQVa9d_MYrp6srNElW59rvwf55ysiGsTsSyoLsgIHgQEE0x6amdhDTS-ayLJg4bK19K3idpIip9Tk1NPykybEU07S0VPR9gf7Mrk5lwDHU0ntEvx9LqajIE6KfXpJZIVwozV-g9dTXAurJl4l_fLRNmcxzHlWJ-rxN0I-jGOZcfglOcBWbQDKjGJYYrx20fY2BFH-twKWh4NrmyAAxiyuEN2KZRa75K0oSgWymU7ipOteWd7GaEXnVBK_CvrgYCnX5rCcaOlZclr1RgixrZ2bnkNP2LGs6rtZetaPfhqd6FqtRypLkaBh_eN_Ts7NIWJ60TLxrSo4-uFugyeIyL4GWwPQU96B2v7XQQ8GAYyDgHrvw3ONhAUqXVOauPCnP8maHb90mvDDqXxPTan-t8Cc0A6SE-jBCAbH42n072zf5hVsIMXReeGnxEc_mhB1VSsL59wackl_jmvszMmIUXE1h8HMm2jk1Ismb90JxGlsP01vQpypQrkNboF-swBlvAS3B73KXFVuhKLlWERWO41PgXBui-2Qa9gDLzuKBRHGM59mNAkT8-JzME8pQn-jRzIlXh9A1AZfAC4NUXcdFTA",
+    "account_id": "938e9986-8110-4b67-a45c-6ba62299a121",
+}
+
+# Thông tin MT5 gốc (tham khảo)
 MT5_CONFIG = {
     "login": 463028636,
     "password": "Vuduybach2909@",
     "server": "Exness-MT5Trial17",
-    "timeout": 60000,
-    "portable": False,
 }
 
 # ─── CẤU HÌNH SYMBOL GIAO DỊCH ───────────────────────────────────────────────

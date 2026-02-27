@@ -22,6 +22,7 @@ SCP_CMD="scp"
 BOT_FILES=(
     "main.py"
     "config.py"
+    "mt5_api.py"
     "news_analyzer.py"
     "technical_analyzer.py"
     "risk_manager.py"
@@ -33,7 +34,8 @@ BOT_FILES=(
 )
 
 echo "╔══════════════════════════════════════════════════════╗"
-echo "║  🚀 DEPLOY MT5 Bot → VPS ($VPS_HOST)               ║"
+echo "║  🚀 DEPLOY MT5 Bot v3.0 → VPS ($VPS_HOST)          ║"
+echo "║  Mode: MetaAPI Cloud (không cần Wine/MT5)           ║"
 echo "╚══════════════════════════════════════════════════════╝"
 echo ""
 
@@ -58,12 +60,14 @@ fi
 
 # ─── LẦN ĐẦU: CÀI ĐẶT MÔI TRƯỜNG ───────────────────────────────────────────
 if [ "$DO_SETUP" = true ]; then
-    echo "⚙️  [SETUP] Cài đặt môi trường VPS (mất 10-20 phút)..."
+    echo "⚙️  [SETUP] Cài đặt môi trường VPS (mất 1-2 phút)..."
     echo ""
 
-    # Upload setup script
-    echo "📤 Upload setup_vps.sh..."
+    # Upload setup script + requirements
+    echo "📤 Upload setup files..."
     $SCP_CMD setup_vps.sh ${VPS_USER}@${VPS_HOST}:/tmp/setup_vps.sh
+    $SSH_CMD "mkdir -p ${VPS_DIR}"
+    $SCP_CMD requirements.txt ${VPS_USER}@${VPS_HOST}:${VPS_DIR}/requirements.txt
 
     # Chạy setup trên VPS
     echo "🔧 Chạy cài đặt trên VPS..."
@@ -93,16 +97,21 @@ done
 echo ""
 echo "✅ Upload xong!"
 
+# ─── CÀI THƯ VIỆN NẾU CẦN ───────────────────────────────────────────────────
+echo ""
+echo "📚 Kiểm tra thư viện Python..."
+$SSH_CMD "source ${VPS_DIR}/venv/bin/activate 2>/dev/null && pip install -r ${VPS_DIR}/requirements.txt -q 2>/dev/null || echo '⚠️ Chạy bash deploy.sh --setup trước'"
+
 # ─── RESTART BOT ──────────────────────────────────────────────────────────────
 echo ""
 echo "🔄 Restart bot service..."
-$SSH_CMD "systemctl restart mt5bot 2>/dev/null || echo 'Service chưa chạy, starting...'; systemctl start mt5bot 2>/dev/null || true"
+$SSH_CMD "systemctl restart mt5bot 2>/dev/null || systemctl start mt5bot 2>/dev/null || echo 'Chạy --setup trước'"
 
-# Chờ 3 giây rồi kiểm tra
-sleep 3
+# Chờ rồi kiểm tra
+sleep 5
 echo ""
 echo "📊 Trạng thái bot:"
-$SSH_CMD "systemctl status mt5bot --no-pager -l 2>/dev/null || echo 'Kiểm tra: journalctl -u mt5bot -f'"
+$SSH_CMD "systemctl status mt5bot --no-pager -l 2>/dev/null || echo 'Service chưa sẵn sàng'"
 
 echo ""
 echo "╔══════════════════════════════════════════════════════╗"
@@ -112,7 +121,7 @@ echo "║  Quản lý từ xa (SSH):                               ║"
 echo "║    ssh ${VPS_USER}@${VPS_HOST}                      ║"
 echo "║                                                      ║"
 echo "║  Xem log realtime:                                   ║"
-echo "║    ssh ${VPS_USER}@${VPS_HOST} journalctl -u mt5bot -f"
+echo "║    ssh ${VPS_USER}@${VPS_HOST} \"tail -f ${VPS_DIR}/logs/bot_stderr.log\""
 echo "║                                                      ║"
 echo "║  Lệnh hữu ích:                                      ║"
 echo "║    bash deploy.sh            # Cập nhật code         ║"

@@ -7,7 +7,7 @@
 ╚══════════════════════════════════════════════════════════════╝
 
 LUỒNG HOẠT ĐỘNG v2.0:
-  1. Kết nối MT5
+  1. Kết nối MetaAPI Cloud (không cần MT5 terminal)
   2. Khởi chạy TradeMonitor (background thread → theo dõi close + trailing)
   3. Vòng lặp phân tích:
      a. Kiểm tra Daily Limit (đạt target hoặc quá loss → dừng)
@@ -68,7 +68,7 @@ class TradingBot:
                     └─────────────────────┘
     """
 
-    VERSION = "2.0.0"
+    VERSION = "3.0.0"
 
     def __init__(self):
         self.logger = setup_logger("TradingBot")
@@ -107,9 +107,9 @@ class TradingBot:
         """Khởi động bot."""
         self._banner()
 
-        # Kết nối MT5
+        # Kết nối MetaAPI Cloud
         if not self.executor.connect():
-            self.notifier.notify_error("Không thể kết nối MT5!")
+            self.notifier.notify_error("Không thể kết nối MetaAPI!")
             return
 
         # Khởi chạy Trade Monitor (background thread)
@@ -376,6 +376,7 @@ class TradingBot:
 ║  📌 Symbol       : {SYMBOL:<41}║
 ║  ⏱️  Entry TF     : {TIMEFRAME:<41}║
 ║  📈 HTF Confirm  : {TIMEFRAME_HTF:<41}║
+║  ☁️  Connection   : MetaAPI Cloud (mọi OS)              ║
 ║  📰 News Sources : Finnhub + AlphaVantage + MarketAux        ║
 ║  📊 Indicators   : RSI+MACD+EMA+BB+Stoch (5 chỉ báo)       ║
 ║  🕯️ Patterns     : Engulfing, Pin Bar, Morning/Evening Star ║
@@ -397,8 +398,8 @@ if __name__ == "__main__":
         python main.py
 
     YÊU CẦU:
-        1. MT5 terminal đang chạy (Windows)
-        2. config.py đã điền: MT5 login, Finnhub key, Telegram bot
+        1. config.py đã điền: MetaAPI token + account_id
+        2. config.py đã điền: Finnhub key, Telegram bot
         3. pip install -r requirements.txt
     """
     bot = TradingBot()

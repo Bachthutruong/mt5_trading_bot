@@ -25,10 +25,7 @@ from typing import Optional, List
 from logger import setup_logger
 from config import SYMBOL, TIMEFRAME, TIMEFRAME_HTF, INDICATOR_CONFIG, RISK_CONFIG, SIGNAL_CONFIG
 
-try:
-    import MetaTrader5 as mt5
-except ImportError:
-    mt5 = None
+import mt5_api as mt5
 
 
 @dataclass
@@ -234,10 +231,6 @@ class TechnicalAnalyzer:
     # ─── LẤY DỮ LIỆU NẾN ────────────────────────────────────────────────────
 
     def _get_candles(self, tf_str: str, count: int) -> Optional[pd.DataFrame]:
-        if mt5 is None:
-            self.logger.error("MetaTrader5 chưa được cài đặt (chạy trên Windows).")
-            return None
-
         tf_int = self.TF_MAP.get(tf_str.upper())
         if tf_int is None:
             return None

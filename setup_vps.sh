@@ -1,161 +1,44 @@
 #!/bin/bash
 # ╔══════════════════════════════════════════════════════════════╗
-# ║   SETUP VPS: Cài đặt môi trường cho MT5 Trading Bot        ║
-# ║   Chạy trên VPS (Ubuntu x86_64)                            ║
+# ║   SETUP VPS: MetaAPI Cloud (không cần Wine/MT5 Terminal)    ║
+# ║   Chỉ cần Python + pip + systemd                           ║
 # ╚══════════════════════════════════════════════════════════════╝
-#
-# Script này được tự động chạy bởi deploy.sh
-# KHÔNG CHẠY THỦ CÔNG trên Mac — chỉ chạy trên VPS
 
 set -e
 
 echo "╔══════════════════════════════════════════════════════╗"
-echo "║  MT5 Trading Bot — Cài đặt VPS                     ║"
+echo "║  MT5 Trading Bot — Setup VPS (MetaAPI Cloud)        ║"
 echo "╚══════════════════════════════════════════════════════╝"
-
-# ─── 0. DỌN DẸP LỖI CŨ ───────────────────────────────────────────────────────
-echo ""
-echo "🧹 [0/7] Dọn dẹp cấu hình lỗi cũ (nếu có)..."
-rm -f /etc/apt/sources.list.d/winehq*.sources 2>/dev/null || true
-rm -f /etc/apt/keyrings/winehq*.key 2>/dev/null || true
 
 # ─── 1. CẬP NHẬT HỆ THỐNG ────────────────────────────────────────────────────
 echo ""
-echo "📦 [1/7] Cập nhật hệ thống..."
-apt-get update -y
-apt-get upgrade -y
-apt-get install -y wget curl gnupg2 software-properties-common \
-    xvfb cabextract unzip p7zip-full screen htop
+echo "📦 [1/3] Cập nhật hệ thống..."
+apt-get update -y -qq
+apt-get install -y -qq python3 python3-pip python3-venv curl
 
-# ─── 2. CÀI WINE ─────────────────────────────────────────────────────────────
+# ─── 2. PYTHON VIRTUAL ENVIRONMENT ───────────────────────────────────────────
 echo ""
-echo "🍷 [2/7] Cài đặt Wine..."
+echo "🐍 [2/3] Tạo Python venv + cài thư viện..."
+mkdir -p /opt/mt5bot/logs
 
-# Xóa repo WineHQ cũ bị lỗi (nếu có từ lần chạy trước)
-rm -f /etc/apt/sources.list.d/winehq*.sources 2>/dev/null || true
-rm -f /etc/apt/keyrings/winehq*.key 2>/dev/null || true
-
-# Kiểm tra nếu Wine đã cài
-if command -v wine &>/dev/null; then
-    echo "   Wine đã có: $(wine --version)"
-else
-    # Cài Wine trực tiếp từ repo mặc định của Ubuntu (an toàn và tương thích nhất)
-    dpkg --add-architecture i386
-    apt-get update -y
-    apt-get install -y wine wine32 wine64
-    echo "   ✅ Wine cài xong: $(wine --version)"
+if [ ! -d "/opt/mt5bot/venv" ]; then
+    python3 -m venv /opt/mt5bot/venv
 fi
 
-# ─── 3. KHỞI TẠO WINE PREFIX ─────────────────────────────────────────────────
+source /opt/mt5bot/venv/bin/activate
+pip install --upgrade pip -q
+pip install -r /opt/mt5bot/requirements.txt -q
+echo "   Python: $(python3 --version)"
+
+# ─── 3. SYSTEMD SERVICE ──────────────────────────────────────────────────────
 echo ""
-echo "🔧 [3/7] Khởi tạo Wine prefix..."
+echo "⚙️  [3/3] Tạo systemd service..."
 
-export DISPLAY=:99
-export WINEDEBUG=-all
-export WINEPREFIX=/root/.wine
-
-# Khởi động virtual display
-Xvfb :99 -screen 0 1024x768x16 &
-XVFB_PID=$!
-sleep 2
-
-if [ ! -d "$WINEPREFIX/drive_c" ]; then
-    echo "   Tạo Wine prefix mới (win64)..."
-    WINEARCH=win64 wineboot --init
-    wineserver --wait
-    echo "   ✅ Wine prefix OK"
-else
-    echo "   Wine prefix đã tồn tại"
-fi
-
-# ─── 4. CÀI PYTHON CHO WINDOWS (qua Wine) ────────────────────────────────────
-echo ""
-echo "🐍 [4/7] Cài Python 3.11 Windows (qua Wine)..."
-
-PYTHON_CHECK=$(wine C:\\Python311\\python.exe --version 2>/dev/null || echo "NOT_FOUND")
-if [[ "$PYTHON_CHECK" == *"3.11"* ]]; then
-    echo "   Python đã có: $PYTHON_CHECK"
-else
-    echo "   Đang tải Python 3.11..."
-    wget -q -O /tmp/python-installer.exe \
-        "https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe"
-
-    echo "   Đang cài đặt Python (có thể mất 1-2 phút)..."
-    wine /tmp/python-installer.exe /quiet /passive \
-        InstallAllUsers=1 PrependPath=1 \
-        Include_pip=1 Include_test=0 \
-        TargetDir=C:\\Python311
-
-    wineserver --wait
-    rm -f /tmp/python-installer.exe
-
-    # Xác nhận
-    wine C:\\Python311\\python.exe --version
-    echo "   ✅ Python cài xong"
-fi
-
-# Tạo alias tiện ích
-cat > /usr/local/bin/winpy << 'ENDSCRIPT'
-#!/bin/bash
-export DISPLAY=:99
-export WINEDEBUG=-all
-export WINEPREFIX=/root/.wine
-wine C:\\Python311\\python.exe "$@"
-ENDSCRIPT
-chmod +x /usr/local/bin/winpy
-
-cat > /usr/local/bin/winpip << 'ENDSCRIPT'
-#!/bin/bash
-export DISPLAY=:99
-export WINEDEBUG=-all
-export WINEPREFIX=/root/.wine
-wine C:\\Python311\\Scripts\\pip.exe "$@"
-ENDSCRIPT
-chmod +x /usr/local/bin/winpip
-
-# ─── 5. CÀI THƯ VIỆN PYTHON ──────────────────────────────────────────────────
-echo ""
-echo "📚 [5/7] Cài thư viện Python..."
-winpip install --no-cache-dir MetaTrader5 pandas numpy requests python-dateutil pytz
-wineserver --wait
-echo "   ✅ Thư viện Python OK"
-
-# ─── 6. CÀI MT5 TERMINAL ──────────────────────────────────────────────────────
-echo ""
-echo "📈 [6/7] Cài MetaTrader 5 Terminal..."
-
-MT5_EXE=$(find "$WINEPREFIX" -name "terminal64.exe" -type f 2>/dev/null | head -1)
-if [ -n "$MT5_EXE" ]; then
-    echo "   MT5 đã có: $MT5_EXE"
-else
-    echo "   Đang tải MT5 installer..."
-    wget -q -O /tmp/mt5setup.exe \
-        "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
-
-    echo "   Đang cài MT5 (khoảng 30-60 giây)..."
-    wine /tmp/mt5setup.exe /auto
-    sleep 30
-    wineserver --wait
-    rm -f /tmp/mt5setup.exe
-
-    MT5_EXE=$(find "$WINEPREFIX" -name "terminal64.exe" -type f 2>/dev/null | head -1)
-    if [ -n "$MT5_EXE" ]; then
-        echo "   ✅ MT5 đã cài: $MT5_EXE"
-    else
-        echo "   ⚠️  MT5 có thể chưa cài xong. Thử chạy lại script."
-    fi
-fi
-
-# Dừng Xvfb tạm thời
-kill $XVFB_PID 2>/dev/null || true
-
-# ─── 7. TẠO SYSTEMD SERVICE (tự khởi động + auto-restart) ─────────────────────
-echo ""
-echo "⚙️  [7/7] Tạo systemd service..."
+systemctl stop mt5bot 2>/dev/null || true
 
 cat > /etc/systemd/system/mt5bot.service << 'EOF'
 [Unit]
-Description=MT5 Trading Bot v2.0
+Description=MT5 Trading Bot (MetaAPI Cloud)
 After=network.target
 Wants=network-online.target
 
@@ -163,19 +46,11 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=/opt/mt5bot
-Environment=DISPLAY=:99
-Environment=WINEDEBUG=-all
-Environment=WINEPREFIX=/root/.wine
-
-# Khởi động Xvfb trước, rồi MT5, rồi bot
-ExecStartPre=/bin/bash -c 'rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null; Xvfb :99 -screen 0 1024x768x16 & sleep 2'
-ExecStart=/usr/local/bin/winpy /opt/mt5bot/main.py
-
-# Auto-restart nếu crash (chờ 30 giây)
-Restart=on-failure
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/mt5bot/venv/bin/python /opt/mt5bot/main.py
+Restart=always
 RestartSec=30
-
-# Log
 StandardOutput=append:/opt/mt5bot/logs/bot_stdout.log
 StandardError=append:/opt/mt5bot/logs/bot_stderr.log
 
@@ -186,22 +61,15 @@ EOF
 systemctl daemon-reload
 systemctl enable mt5bot.service
 
-# ─── TẠO THƯ MỤC BOT ─────────────────────────────────────────────────────────
-mkdir -p /opt/mt5bot/logs
+> /opt/mt5bot/logs/bot_stdout.log
+> /opt/mt5bot/logs/bot_stderr.log
 
 echo ""
 echo "╔══════════════════════════════════════════════════════╗"
-echo "║  ✅ CÀI ĐẶT HOÀN TẤT!                              ║"
+echo "║  ✅ HOÀN TẤT! Bot sẽ chạy qua MetaAPI Cloud        ║"
+echo "║  Không cần Wine, MT5 Terminal hay Xvfb               ║"
 echo "╠══════════════════════════════════════════════════════╣"
-echo "║  Wine:    $(wine --version 2>/dev/null || echo 'checking...')"
-echo "║  Python:  $(winpy --version 2>/dev/null || echo 'checking...')"
-echo "║  MT5:     ${MT5_EXE:-'Chưa tìm thấy'}"
-echo "║  Bot dir: /opt/mt5bot/"
-echo "║  Service: mt5bot.service"
-echo "╠══════════════════════════════════════════════════════╣"
-echo "║  Lệnh quản lý:"
-echo "║    systemctl start mt5bot    # Chạy bot"
-echo "║    systemctl stop mt5bot     # Dừng bot"
-echo "║    systemctl status mt5bot   # Xem trạng thái"
-echo "║    journalctl -u mt5bot -f   # Xem log realtime"
+echo "║  systemctl start mt5bot   # Chạy"
+echo "║  systemctl stop mt5bot    # Dừng"
+echo "║  tail -f /opt/mt5bot/logs/bot_stderr.log  # Xem log"
 echo "╚══════════════════════════════════════════════════════╝"

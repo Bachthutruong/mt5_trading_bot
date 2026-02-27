@@ -17,10 +17,7 @@ from typing import Optional
 from logger import setup_logger
 from config import SYMBOL, RISK_CONFIG, SIGNAL_CONFIG
 
-try:
-    import MetaTrader5 as mt5
-except ImportError:
-    mt5 = None
+import mt5_api as mt5
 
 
 @dataclass
@@ -77,9 +74,6 @@ class RiskManager:
         - sl_distance = |entry - sl| tính bằng ticks
         - lot = risk_amount / (sl_ticks × tick_value)
         """
-        if mt5 is None:
-            return self._bad("MetaTrader5 chưa cài đặt")
-
         account = mt5.account_info()
         if account is None:
             return self._bad("Không lấy được thông tin tài khoản")
@@ -142,9 +136,6 @@ class RiskManager:
         3. Không có lệnh trùng hướng
         4. Spread bình thường
         """
-        if mt5 is None:
-            return PreTradeCheck(False, "MT5 chưa cài đặt", 0, 0)
-
         # ── 1. Session filter ─────────────────────────────────────────────────
         if self.session_filter and not self._is_in_session():
             return PreTradeCheck(False, "Ngoài phiên giao dịch (chờ London/NY)", 0, 0)
@@ -222,8 +213,6 @@ class RiskManager:
 
     def check_slippage(self, expected: float, actual: float) -> bool:
         """Kiểm tra slippage sau khi lệnh khớp."""
-        if mt5 is None:
-            return True
         sym = mt5.symbol_info(SYMBOL)
         if sym is None or sym.point == 0:
             return True

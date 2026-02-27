@@ -18,10 +18,7 @@ from typing import Dict, Optional
 from logger import setup_logger
 from config import RISK_CONFIG, SYMBOL, TELEGRAM_CONFIG
 
-try:
-    import MetaTrader5 as mt5
-except ImportError:
-    mt5 = None
+import mt5_api as mt5
 
 
 class TradeMonitor:
@@ -116,9 +113,6 @@ class TradeMonitor:
         So sánh danh sách lệnh đang mở với snapshot trước đó.
         Nếu một ticket biến mất → lệnh đã đóng → gửi thông báo.
         """
-        if mt5 is None:
-            return
-
         # Lấy tất cả lệnh đang mở thuộc bot này (theo magic number)
         current_positions = mt5.positions_get(symbol=SYMBOL)
         active_tickets = set()
@@ -141,9 +135,6 @@ class TradeMonitor:
 
     def _handle_closed_trade(self, ticket: int):
         """Xử lý khi phát hiện lệnh đã đóng — lấy lịch sử và gửi thông báo."""
-        if mt5 is None:
-            return
-
         trade_info = self._open_positions.pop(ticket, {})
 
         # Lấy deal history để biết P&L thực tế
@@ -230,7 +221,7 @@ class TradeMonitor:
         Trailing Stop: khi lãi đạt ngưỡng kích hoạt, dịch SL theo giá.
         Giúp bảo vệ lợi nhuận khi giá chạy đúng hướng.
         """
-        if not self.trailing_enabled or mt5 is None:
+        if not self.trailing_enabled:
             return
 
         ticket   = pos.ticket
@@ -302,9 +293,6 @@ class TradeMonitor:
         Kiểm tra Daily Loss Limit và Daily Profit Target.
         Nếu vượt ngưỡng → trả về True để báo cho main loop dừng giao dịch.
         """
-        if mt5 is None:
-            return False
-
         account = mt5.account_info()
         if account is None:
             return False

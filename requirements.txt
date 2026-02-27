@@ -1,9 +1,9 @@
-# ─── THƯ VIỆN CẦN THIẾT CHO MT5 TRADING BOT v2.0 ─────────────────────────────
-# Cài đặt: pip install -r requirements.txt
-# Lưu ý: MetaTrader5 CHỈ chạy trên Windows (trên Mac chỉ cài được các lib còn lại)
+# ─── THƯ VIỆN CẦN THIẾT CHO MT5 TRADING BOT v3.0 ─────────────────────────────
+# Trên VPS Wine: pip install qua Wine Python (wine python.exe -m pip install ...)
+# Trên native Linux: pip install -r requirements.txt (MetaTrader5 sẽ skip)
 
-# ── MetaTrader 5 (chỉ Windows) ────────────────────────────────────────────────
-MetaTrader5>=5.0.45
+# ── MetaTrader 5 (chỉ Windows / Wine) ─────────────────────────────────────────
+# MetaTrader5>=5.0.45   # Cài riêng qua Wine Python, không cài trên Linux native
 
 # ── Xử lý dữ liệu & chỉ báo kỹ thuật ───────────────────────────────────────
 pandas>=2.0.0
