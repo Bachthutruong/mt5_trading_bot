@@ -26,6 +26,8 @@ Thuật toán tổng hợp:
   - Phân loại News Strength theo score
 """
 
+import os
+import re
 import xml.etree.ElementTree as ET
 import time
 import requests
@@ -59,6 +61,8 @@ class NewsAnalysisResult:
     active_sources: int         # Số nguồn trả về dữ liệu
 
     timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # Chi tiết từng bài báo đã đọc: {source, title, url, published_at, score, sentiment, keywords}
+    article_details: List[dict] = field(default_factory=list)
 
 
 class NewsAnalyzer:
@@ -114,6 +118,15 @@ class NewsAnalyzer:
         self._calendar_events: List[dict] = []
         self._calendar_fetched: Optional[datetime] = None
 
+        # AlphaVantage cache riêng (chỉ 25 calls/ngày free tier)
+        # 2 bots × 12 calls/ngày = 24/ngày ≤ 25 ✓
+        self._av_cache: Optional[tuple] = None
+        self._av_cache_time: Optional[datetime] = None
+        self._av_cache_min: int = 120   # Cache 2 giờ riêng cho AV
+
+        # MarketAux rate-limit backoff (free tier 100 calls/tháng)
+        self._maux_retry_after: Optional[datetime] = None
+
         self.logger.info(
             "NewsAnalyzer v3.0 | Finnhub + AlphaVantage + MarketAux | "
             "Time-decay + Momentum + Contradiction detection"
@@ -137,11 +150,11 @@ class NewsAnalyzer:
         # ── Bước B: Lấy dữ liệu từ các nguồn ────────────────────────────────
         self.logger.info("Đang lấy tin tức từ đa nguồn (v3.0 time-decay)...")
 
-        finnhub_score, finnhub_n, finnhub_bull, finnhub_bear, finnhub_lines = \
+        finnhub_score, finnhub_n, finnhub_bull, finnhub_bear, finnhub_lines, finnhub_articles = \
             self._analyze_finnhub()
-        av_score,      av_n,      av_bull,      av_bear,      av_lines      = \
+        av_score,      av_n,      av_bull,      av_bear,      av_lines,      av_articles      = \
             self._analyze_alphavantage()
-        maux_score,    maux_n,    maux_bull,    maux_bear,    maux_lines    = \
+        maux_score,    maux_n,    maux_bull,    maux_bear,    maux_lines,    maux_articles    = \
             self._analyze_marketaux()
 
         # ── Bước C: Tổng hợp có trọng số động ────────────────────────────────
@@ -196,7 +209,8 @@ class NewsAnalyzer:
         )
 
         # ── Bước G: Gộp headlines nổi bật ────────────────────────────────────
-        all_lines  = (finnhub_lines + av_lines + maux_lines)[:5]
+        all_lines          = (finnhub_lines + av_lines + maux_lines)[:5]
+        all_article_details = finnhub_articles + av_articles + maux_articles
         total_bull = finnhub_bull + av_bull + maux_bull
         total_bear = finnhub_bear + av_bear + maux_bear
 
@@ -238,6 +252,7 @@ class NewsAnalyzer:
             sentiment_trend=sentiment_trend,
             contradiction=contradiction,
             active_sources=active_sources,
+            article_details=all_article_details,
         )
 
         self._update_cache(result)
@@ -290,11 +305,12 @@ class NewsAnalyzer:
                 self.logger.warning(f"Finnhub lỗi ({category}): {e}")
 
         if not articles:
-            return 0.0, 0, 0, 0, []
+            return 0.0, 0, 0, 0, [], []
 
         bull, bear = 0, 0
-        headlines  = []
+        headlines   = []
         weighted_scores = []
+        art_details = []
 
         for art in articles:
             pub_dt  = art.get("_pub_dt", now)
@@ -304,26 +320,44 @@ class NewsAnalyzer:
             summary  = (art.get("summary",  "") or "").lower()
 
             s = 0.0
+            matched_kw = []
             for kw in self.kw_bullish:
-                if kw in headline: s += 2; bull += 1
-                elif kw in summary: s += 1
+                if self._kw_match(kw, headline):
+                    s += 2; bull += 1; matched_kw.append(kw)
+                elif self._kw_match(kw, summary):
+                    s += 1; matched_kw.append(kw)
             for kw in self.kw_bearish:
-                if kw in headline: s -= 2; bear += 1
-                elif kw in summary: s -= 1
+                if self._kw_match(kw, headline):
+                    s -= 2; bear += 1; matched_kw.append(f"-{kw}")
+                elif self._kw_match(kw, summary):
+                    s -= 1; matched_kw.append(f"-{kw}")
 
             # Chuẩn hoá về [-1, +1] tạm thời theo số keyword
             total_kw = len(self.kw_bullish) + len(self.kw_bearish)
             norm_s = max(-1.0, min(1.0, s / max(total_kw * 0.1, 1)))
-            weighted_scores.append(norm_s * tw)
+            # Chỉ tính điểm bài có keyword match — tránh bài s=0 pha loãng
+            if s != 0:
+                weighted_scores.append(norm_s * tw)
+                raw_summary = self._strip_html((art.get("summary", "") or "").strip())
+                art_details.append({
+                    "source": "Finnhub",
+                    "title": (art.get("headline", "") or "").strip(),
+                    "url": art.get("url", ""),
+                    "published_at": pub_dt.isoformat() if hasattr(pub_dt, 'isoformat') else "",
+                    "score": round(norm_s, 3),
+                    "sentiment": "bullish" if s > 0 else "bearish",
+                    "keywords": matched_kw[:5],
+                    "summary": raw_summary[:220] + ("…" if len(raw_summary) > 220 else ""),
+                })
 
-            if abs(s) >= 2 and len(headlines) < 3:
+            if abs(s) >= 1 and len(headlines) < 3:
                 icon = "🟢" if s > 0 else "🔴"
                 h = art.get("headline", "").strip()[:100]
                 if h:
                     headlines.append(f"{icon}[Finnhub] {h}")
 
-        total_sig = bull + bear
-        base_score = (bull - bear) / max(total_sig, 1) if total_sig > 0 else 0.0
+        total_articles = len(articles)   # Chuẩn hóa theo tổng số bài, không chỉ bài match
+        base_score = (bull - bear) / max(total_articles, 1) if total_articles > 0 else 0.0
         # Kết hợp base_score với weighted average
         if weighted_scores:
             td_avg = sum(weighted_scores) / len(weighted_scores)
@@ -333,12 +367,13 @@ class NewsAnalyzer:
 
         score = max(-1.0, min(1.0, score))
         self.logger.debug(
-            f"Finnhub: {len(articles)} tin | Score={score:+.3f} | B/B: {bull}/{bear}"
+            f"Finnhub: {len(articles)} tin | Score={score:+.3f} | B/B: {bull}/{bear} | "
+            f"Bài khớp keyword: {len(art_details)}"
         )
-        return round(score, 3), len(articles), bull, bear, headlines
+        return round(score, 3), len(articles), bull, bear, headlines, art_details
 
     def _mock_finnhub(self):
-        return 0.3, 5, 3, 1, ["🟢[Finnhub-Demo] Gold rises on safe haven demand"]
+        return 0.3, 5, 3, 1, ["🟢[Finnhub-Demo] Gold rises on safe haven demand"], []
 
     # ─── NGUỒN 2: ALPHA VANTAGE ───────────────────────────────────────────────
 
@@ -350,36 +385,60 @@ class NewsAnalyzer:
         if "YOUR" in self.av_key:
             return 0.0, 0, 0, 0, []
 
+        # Cache riêng 120 phút để không vượt 25 calls/ngày free tier
+        now_av = datetime.now(timezone.utc)
+        if self._av_cache is not None and self._av_cache_time is not None:
+            elapsed_av = (now_av - self._av_cache_time).total_seconds() / 60
+            if elapsed_av < self._av_cache_min:
+                return self._av_cache
+
         try:
             topics = "financial_markets,economy_macro"
             if SYMBOL == "BTCUSD":
                 topics += ",blockchain"
 
+            params_av = {
+                "function": "NEWS_SENTIMENT",
+                "topics":   topics,
+                "limit":    self.news_count,
+                "apikey":   self.av_key,
+            }
+            av_ticker_val = NEWS_CONFIG.get("av_ticker", "")
+            if av_ticker_val:
+                params_av["tickers"] = av_ticker_val   # Chỉ gửi nếu hợp lệ
+
             resp = requests.get(
                 self.ALPHAVANTAGE_BASE,
-                params={
-                    "function": "NEWS_SENTIMENT",
-                    "tickers":  NEWS_CONFIG["av_ticker"],
-                    "topics":   topics,
-                    "limit":    self.news_count,
-                    "apikey":   self.av_key,
-                },
+                params=params_av,
                 timeout=10
             )
             if resp.status_code != 200:
                 self.logger.warning(f"AlphaVantage HTTP {resp.status_code}")
-                return 0.0, 0, 0, 0, []
+                # Cache empty để không gọi lại liên tục khi bị rate-limit
+                empty = (0.0, 0, 0, 0, [], [])
+                self._av_cache = empty; self._av_cache_time = now_av
+                return empty
 
             data = resp.json()
+            # Nếu AV trả về rate-limit notice, cache empty
+            if "Information" in data or "Note" in data:
+                note = data.get("Information", data.get("Note", ""))
+                self.logger.warning(f"AlphaVantage rate-limit/Note: {note[:80]}")
+                empty = (0.0, 0, 0, 0, [], [])
+                self._av_cache = empty; self._av_cache_time = now_av
+                return empty
             feed = data.get("feed", [])
         except Exception as e:
             self.logger.warning(f"AlphaVantage lỗi: {e}")
-            return 0.0, 0, 0, 0, []
+            empty = (0.0, 0, 0, 0, [], [])
+            self._av_cache = empty; self._av_cache_time = now_av
+            return empty
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=self.max_age_h)
         now    = datetime.now(timezone.utc)
         bull, bear, headline_list = 0, 0, []
-        weighted_scores = []
+        weighted_scores  = []
+        av_article_details = []
 
         label_map = {
             "Bullish":          +1.0,
@@ -397,7 +456,7 @@ class NewsAnalyzer:
                     continue
                 hours_ago = (now - pub_dt).total_seconds() / 3600
             except Exception:
-                hours_ago = self.max_age_h  # default: tối đa
+                continue   # Bỏ qua bài có timestamp không hợp lệ
 
             # Time-decay weight
             tw = self._time_weight(hours_ago)
@@ -417,8 +476,21 @@ class NewsAnalyzer:
             if label_score > 0: bull += 1
             elif label_score < 0: bear += 1
 
-            # Áp dụng cả relevance và time-decay
-            weighted_scores.append(label_score * relevance * tw)
+            # Áp dụng cả relevance và time-decay (lưu cả score lẫn weight riêng)
+            weighted_scores.append((label_score * relevance, tw))
+
+            if label_score != 0:
+                raw_summary = self._strip_html((art.get("summary", "") or "").strip())
+                av_article_details.append({
+                    "source": "AlphaVantage",
+                    "title": (art.get("title", "") or "").strip(),
+                    "url": art.get("url", ""),
+                    "published_at": pub_dt.isoformat(),
+                    "score": round(label_score * relevance, 3),
+                    "sentiment": label,
+                    "keywords": [],
+                    "summary": raw_summary[:220] + ("…" if len(raw_summary) > 220 else ""),
+                })
 
             if abs(label_score) >= 0.5 and len(headline_list) < 2:
                 icon  = "🟢" if label_score > 0 else "🔴"
@@ -427,19 +499,25 @@ class NewsAnalyzer:
                     headline_list.append(f"{icon}[AV/{label}] {title}")
 
         if not weighted_scores:
-            return 0.0, 0, 0, 0, []
+            empty = (0.0, 0, 0, 0, [], [])
+            self._av_cache = empty; self._av_cache_time = datetime.now(timezone.utc)
+            return empty
 
-        # Normalize để time-decay không làm giảm magnitude quá nhiều
-        total_tw  = sum(abs(w) for w in weighted_scores)
-        raw_sum   = sum(weighted_scores)
-        final_score = raw_sum / max(len(weighted_scores), 1)
+        # Weighted average đúng: Σ(score × weight) / Σ(weight)
+        total_tw    = sum(tw for _, tw in weighted_scores)
+        raw_sum     = sum(s * tw for s, tw in weighted_scores)
+        final_score = raw_sum / max(total_tw, 1e-9)
         final_score = max(-1.0, min(1.0, final_score))
 
         count = len(weighted_scores)
         self.logger.debug(
-            f"AlphaVantage: {count} tin | Score={final_score:+.3f} | B/B: {bull}/{bear}"
+            f"AlphaVantage: {count} tin | Score={final_score:+.3f} | B/B: {bull}/{bear} | "
+            f"Bài khớp: {len(av_article_details)}"
         )
-        return round(final_score, 3), count, bull, bear, headline_list
+        av_result = (round(final_score, 3), count, bull, bear, headline_list, av_article_details)
+        self._av_cache      = av_result
+        self._av_cache_time = datetime.now(timezone.utc)
+        return av_result
 
     # ─── NGUỒN 3: MARKETAUX ──────────────────────────────────────────────────
 
@@ -448,7 +526,13 @@ class NewsAnalyzer:
         MarketAux API: Entity sentiment cho GOLD/USD/BTC với time-decay.
         """
         if "YOUR" in self.marketaux_key:
-            return 0.0, 0, 0, 0, []
+            return 0.0, 0, 0, 0, [], []
+
+        # Backoff khi bị rate-limit (402/429) — tránh lãng phí quota
+        if self._maux_retry_after and datetime.now(timezone.utc) < self._maux_retry_after:
+            mins_left = int((self._maux_retry_after - datetime.now(timezone.utc)).total_seconds() / 60)
+            self.logger.debug(f"MarketAux: rate-limited, bỏ qua ({mins_left} phút còn lại)")
+            return 0.0, 0, 0, 0, [], []
 
         try:
             resp = requests.get(
@@ -460,24 +544,30 @@ class NewsAnalyzer:
                     "language":       "en",
                     "limit":          min(self.news_count, 50),
                 },
-                timeout=10
+                timeout=20   # Tăng 10→20s: MarketAux API đôi khi chậm
             )
+            if resp.status_code in (402, 429):
+                self._maux_retry_after = datetime.now(timezone.utc) + timedelta(hours=12)
+                self.logger.warning(f"MarketAux rate-limit (HTTP {resp.status_code}) — bỏ qua 12 tiếng")
+                return 0.0, 0, 0, 0, [], []
             if resp.status_code != 200:
-                return 0.0, 0, 0, 0, []
+                return 0.0, 0, 0, 0, [], []
             articles = resp.json().get("data", [])
         except Exception as e:
             self.logger.warning(f"MarketAux lỗi: {e}")
-            return 0.0, 0, 0, 0, []
+            return 0.0, 0, 0, 0, [], []
 
         cutoff = datetime.now(timezone.utc) - timedelta(hours=self.max_age_h)
         now    = datetime.now(timezone.utc)
         bull, bear = 0, 0
         scores     = []
         headlines  = []
+        maux_article_details = []
 
         for art in articles:
             pub_time = art.get("published_at", "")
             hours_ago = self.max_age_h
+            pub_dt = None
             try:
                 pub_dt  = datetime.fromisoformat(pub_time.replace("Z", "+00:00"))
                 if pub_dt < cutoff:
@@ -508,6 +598,17 @@ class NewsAnalyzer:
 
             if art_score != 0:
                 scores.append(art_score * tw)
+                raw_summary = self._strip_html((art.get("description", "") or art.get("snippet", "") or "").strip())
+                maux_article_details.append({
+                    "source": "MarketAux",
+                    "title": (art.get("title", "") or "").strip(),
+                    "url": art.get("url", ""),
+                    "published_at": pub_dt.isoformat() if pub_dt else "",
+                    "score": round(art_score, 3),
+                    "sentiment": "bullish" if art_score > 0 else "bearish",
+                    "keywords": [],
+                    "summary": raw_summary[:220] + ("…" if len(raw_summary) > 220 else ""),
+                })
 
             if abs(art_score) >= 0.3 and len(headlines) < 2:
                 icon  = "🟢" if art_score > 0 else "🔴"
@@ -516,14 +617,38 @@ class NewsAnalyzer:
                     headlines.append(f"{icon}[MktAux] {title}")
 
         if not scores:
-            return 0.0, 0, 0, 0, []
+            return 0.0, 0, 0, 0, [], []
 
         avg_score = sum(scores) / len(scores)
         avg_score = max(-1.0, min(1.0, avg_score))
-        self.logger.debug(f"MarketAux: {len(scores)} tin | Score={avg_score:+.3f}")
-        return round(avg_score, 3), len(scores), bull, bear, headlines
+        self.logger.debug(
+            f"MarketAux: {len(scores)} tin | Score={avg_score:+.3f} | "
+            f"Bài khớp: {len(maux_article_details)}"
+        )
+        return round(avg_score, 3), len(scores), bull, bear, headlines, maux_article_details
 
     # ─── TIME-DECAY WEIGHTING ─────────────────────────────────────────────────
+
+    def _strip_html(self, text: str) -> str:
+        """Loại bỏ HTML tags khỏi summary text."""
+        import re as _re
+        clean = _re.sub(r'<[^>]+>', ' ', text)
+        clean = _re.sub(r'\s+', ' ', clean).strip()
+        return clean
+
+    def _kw_match(self, kw: str, text: str) -> bool:
+        """
+        Word-boundary aware keyword matching để tránh false positive.
+        Ví dụ: 'war' không được khớp trong 'worst', 'forward', 'reward'.
+        - Từ ngắn (≤4 ký tự, không có space/hyphen): dùng \\b word boundary
+        - Từ dài hoặc multi-word phrase: dùng substring match như cũ
+        """
+        if len(kw) <= 4 and ' ' not in kw and '-' not in kw:
+            try:
+                return bool(re.search(r'\b' + re.escape(kw) + r'\b', text))
+            except Exception:
+                return kw in text
+        return kw in text
 
     def _time_weight(self, hours_ago: float) -> float:
         """
@@ -543,11 +668,15 @@ class NewsAnalyzer:
     # ─── NEWS STRENGTH CLASSIFICATION ────────────────────────────────────────
 
     def _classify_strength(self, score: float) -> str:
-        """Phân loại sức mạnh tín hiệu tin tức."""
+        """
+        Phân loại sức mạnh tín hiệu tin tức.
+        Ngưỡng đồng bộ với min_sentiment_score=0.20 để tránh mâu thuẫn:
+          direction=BUY nhưng strength=NEUTRAL khi score=0.20-0.24.
+        """
         if score >= 0.60:    return "STRONG_BULLISH"
-        elif score >= 0.25:  return "BULLISH"
-        elif score >= -0.24: return "NEUTRAL"
-        elif score >= -0.59: return "BEARISH"
+        elif score >= 0.20:  return "BULLISH"        # Đồng bộ ngưỡng direction
+        elif score >= -0.19: return "NEUTRAL"
+        elif score >= -0.59: return "BEARISH"        # Đồng bộ ngưỡng -direction
         else:                return "STRONG_BEARISH"
 
     # ─── SENTIMENT MOMENTUM ──────────────────────────────────────────────────
@@ -705,8 +834,11 @@ class NewsAnalyzer:
                     if date_s and time_s and time_s not in ["", "All Day", "Tentative"]:
                         dt_str   = f"{date_s} {time_s}"
                         event_dt = datetime.strptime(dt_str, "%m-%d-%Y %I:%M%p")
-                        # ForexFactory dùng Eastern Time (UTC-5, bỏ qua DST)
-                        event_dt_utc = event_dt.replace(tzinfo=timezone.utc) + timedelta(hours=5)
+                        # ForexFactory dùng Eastern Time: EST=UTC-5 (Nov–Mar), EDT=UTC-4 (Mar–Nov)
+                        # Ước tính DST: tháng 3-11 ≈ EDT (UTC-4), còn lại EST (UTC-5)
+                        month = event_dt.month
+                        utc_offset = 4 if 3 <= month <= 11 else 5
+                        event_dt_utc = event_dt.replace(tzinfo=timezone.utc) + timedelta(hours=utc_offset)
                         events.append({
                             "name":   title,
                             "impact": impact,
@@ -732,6 +864,39 @@ class NewsAnalyzer:
     def _update_cache(self, result: NewsAnalysisResult):
         self._cache      = result
         self._cache_time = datetime.now(timezone.utc)
+        self._save_state(result)
+
+    def _save_state(self, result: NewsAnalysisResult):
+        """Lưu kết quả phân tích mới nhất ra file JSON để API dashboard đọc."""
+        try:
+            state_dir  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+            os.makedirs(state_dir, exist_ok=True)
+            state_file = os.path.join(state_dir, f"news_{SYMBOL}.json")
+            import json
+            state = {
+                "symbol":          SYMBOL,
+                "timestamp":       result.timestamp.isoformat(),
+                "sentiment_score": result.sentiment_score,
+                "direction":       result.direction,
+                "news_strength":   result.news_strength,
+                "confidence":      result.confidence,
+                "sentiment_trend": result.sentiment_trend,
+                "contradiction":   result.contradiction,
+                "active_sources":  result.active_sources,
+                "news_count":      result.news_count,
+                "bullish_signals": result.bullish_signals,
+                "bearish_signals": result.bearish_signals,
+                "source_scores":   result.source_scores,
+                "top_headlines":   result.top_headlines,
+                "summary":         result.summary,
+                "blackout_active": result.blackout_active,
+                "blackout_reason": result.blackout_reason,
+                "article_details": result.article_details,
+            }
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.logger.debug(f"_save_state lỗi: {e}")
 
     def _create_neutral_result(self, reason: str, blackout=False) -> NewsAnalysisResult:
         return NewsAnalysisResult(

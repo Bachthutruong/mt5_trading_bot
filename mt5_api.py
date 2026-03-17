@@ -188,7 +188,7 @@ else:
     class _Deal:
         ticket: int = 0; order: int = 0; position_id: int = 0; entry: int = 0
         type: int = 0; price: float = 0.0; volume: float = 0.0; profit: float = 0.0
-        reason: int = 0; symbol: str = ""; comment: str = ""
+        reason: int = 0; symbol: str = ""; comment: str = ""; time: int = 0
 
     @dataclass
     class _OrderResult:
@@ -328,7 +328,7 @@ else:
         def positions(self, symbol=None):
             if not self._ok: return None
             d = self._api("GET", f"{self.BASE}/users/current/accounts/{self._aid}/positions")
-            if not d: return None
+            if d is None: return None   # Only None on genuine API error; [] means no positions
             ps = []
             for p in d:
                 if symbol and p.get("symbol","") != symbol: continue
@@ -338,7 +338,7 @@ else:
                     price_open=p.get("openPrice",0), price_current=p.get("currentPrice",0),
                     sl=p.get("stopLoss",0), tp=p.get("takeProfit",0),
                     profit=p.get("profit",0), magic=p.get("magic",0)))
-            return ps if ps else None
+            return ps   # Return [] when no positions (distinguishable from None=error)
 
         def deals(self, f_ts, t_ts):
             if not self._ok: return None
@@ -355,11 +355,20 @@ else:
                 elif "SL" in reason_str: deal_reason = DEAL_REASON_SL
                 
                 total_profit = x.get("profit",0) + x.get("commission",0) + x.get("swap",0)
+                
+                # Handle time handle
+                t_val = x.get("time", x.get("doneTime", ""))
+                if isinstance(t_val, str):
+                    try: ts = int(datetime.fromisoformat(t_val.replace("Z","+00:00")).timestamp())
+                    except: ts = 0
+                else: ts = int(t_val or 0)
+
                 ds.append(_Deal(ticket=int(x.get("id",0)), order=int(x.get("orderId",0)),
                     position_id=int(x.get("positionId",x.get("id",0))),
                     entry=DEAL_ENTRY_OUT if "OUT" in et.upper() else DEAL_ENTRY_IN,
                     price=x.get("price",0), volume=x.get("volume",0),
-                    profit=total_profit, symbol=x.get("symbol",""), reason=deal_reason))
+                    profit=total_profit, symbol=x.get("symbol",""), reason=deal_reason,
+                    time=ts))
             return ds if ds else None
 
         def trade(self, req):

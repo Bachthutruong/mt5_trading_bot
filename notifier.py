@@ -13,6 +13,8 @@ Thông báo đầy đủ:
 """
 
 import requests
+import threading
+import time as _time
 from datetime import datetime, timezone
 from typing import Optional
 from logger import setup_logger
@@ -34,6 +36,10 @@ class Notifier:
         self.chat_id  = TELEGRAM_CONFIG["chat_id"]
         self.parse_mode = TELEGRAM_CONFIG["parse_mode"]
         self._ready   = self._validate_config()
+        # Telegram callback polling (cho interactive daily limit)
+        self._pending_callback: Optional[str] = None  # "daily_continue" | "daily_stop" | None
+        self._polling_active  = False
+        self._update_offset   = 0
 
     # ─── ① THÔNG BÁO TRƯỚC KHI VÀO LỆNH ─────────────────────────────────────
 
@@ -54,6 +60,7 @@ class Notifier:
         adx_value: float = 0.0,
         willr_value: float = -50.0,
         volume_signal: str = "NORMAL",
+        top_headlines: list = None,
     ):
         """Thông báo BẮT BUỘC trước khi đặt lệnh (v3.0 — đầy đủ thông tin)."""
         source_scores = source_scores or {}
@@ -122,6 +129,12 @@ class Notifier:
                 f"📰 <b>Tâm lý: {news_strength} {trend_icon}</b> (Score: {sentiment_score:+.2f})\n"
                 f"Nguồn: {src_str}\n"
                 f"<code>{self._short(news_summary, 200)}</code>\n"
+            )
+            # Thêm headlines nếu có
+            if top_headlines:
+                hl_lines = "\n".join(f"  • {h}" for h in top_headlines[:3])
+                tg_msg += f"📋 <b>Bài báo liên quan:</b>\n{hl_lines}\n"
+            tg_msg += (
                 f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
                 f"ℹ️ {extras_str}"
             )
@@ -220,38 +233,98 @@ class Notifier:
 
     # ─── ⑥ BÁO CÁO TỔNG KẾT NGÀY ────────────────────────────────────────────
 
-    def notify_daily_summary(
-        self, daily_profit: float, wins: int, losses: int, report_date: str
-    ):
-        """Gửi báo cáo tổng kết cuối ngày."""
-        total_trades = wins + losses
-        win_rate = (wins / total_trades * 100) if total_trades > 0 else 0
-        result_emoji = "🏆" if daily_profit >= 0 else "📉"
+    def notify_combined_daily_summary(self, all_stats: dict, report_date: str):
+        """
+        Gửi 1 báo cáo tổng hợp tất cả symbols.
+        all_stats = {"XAUUSD": {...} | None, "USDJPY": {...} | None, "BTCUSD": {...} | None}
+        """
+        total_profit = sum((s["profit"] if s else 0.0) for s in all_stats.values())
+        total_wins   = sum((s["wins"]   if s else 0)   for s in all_stats.values())
+        total_losses = sum((s["losses"] if s else 0)   for s in all_stats.values())
+        total_trades = total_wins + total_losses
+        win_rate = (total_wins / total_trades * 100) if total_trades > 0 else 0
+        result_emoji = "🏆" if total_profit >= 0 else "📉"
 
         time_str = datetime.now().strftime("%H:%M:%S")
-        console = f"""
-╔══════════════════════════════════════════════╗
-║  📅 BÁO CÁO NGÀY {report_date}  [{time_str}]
-╠══════════════════════════════════════════════╣
-║  {result_emoji} P&L hôm nay:  ${daily_profit:+.2f}
-║  ✅ Thắng: {wins}   ❌ Thua: {losses}   📊 Tổng: {total_trades}
-║  🎯 Win Rate: {win_rate:.1f}%
-╚══════════════════════════════════════════════╝"""
-        print(console)
         self.logger.info(
-            f"DAILY SUMMARY | {report_date} | P&L: ${daily_profit:+.2f} | "
-            f"W/L: {wins}/{losses} | WinRate: {win_rate:.1f}%"
+            f"COMBINED DAILY SUMMARY | {report_date} | "
+            f"Total P&L: ${total_profit:+.2f} | W{total_wins}/L{total_losses} | WR: {win_rate:.1f}%"
         )
 
+        if not self._ready:
+            return
+
+        sym_emojis = {"XAUUSD": "🥇", "USDJPY": "💴", "BTCUSD": "₿"}
+        lines = [
+            f"📅 <b>BÁO CÁO NGÀY {report_date}</b>",
+            f"⏰ <code>{time_str} UTC</code>",
+            f"━━━━━━━━━━━━━━━━━━━━━━━━",
+            f"{result_emoji} <b>P&L tổng:</b>  <code>${total_profit:+.2f}</code>",
+            f"📊 <b>Tổng lệnh:</b> <code>{total_trades}</code>"
+            f"  |  🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code>",
+            f"✅ <b>Thắng:</b> <code>{total_wins}</code>"
+            f"  |  ❌ <b>Thua:</b> <code>{total_losses}</code>",
+            f"━━━━━━━━━━━━━━━━━━━━━━━━",
+        ]
+
+        for sym, s in all_stats.items():
+            emoji = sym_emojis.get(sym, "📈")
+            if s is None:
+                lines.append(f"{emoji} <b>{sym}:</b>  <code>Không có dữ liệu</code>")
+            else:
+                sym_trades = s["wins"] + s["losses"]
+                sym_wr = (s["wins"] / sym_trades * 100) if sym_trades > 0 else 0
+                p_emoji = "🟢" if s["profit"] >= 0 else "🔴"
+                lines.append(
+                    f"{emoji} <b>{sym}:</b>  "
+                    f"{p_emoji} <code>${s['profit']:+.2f}</code>  "
+                    f"W<code>{s['wins']}</code>/L<code>{s['losses']}</code>"
+                    f"  (<code>{sym_wr:.0f}%</code>)"
+                )
+
+        self._send("\n".join(lines))
+
+    # ─── THỊ TRƯỜNG MỞ / ĐÓNG CỬA ───────────────────────────────────────────
+
+    def notify_market_opened(self, symbol: str):
+        """Thông báo thị trường / phiên giao dịch mở cửa."""
+        time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n🟢 [{symbol}] THỊ TRƯỜNG MỞ CỬA | {time_str}")
+        self.logger.info(f"MARKET OPENED | {symbol}")
         if self._ready:
             self._send(
-                f"📅 <b>BÁO CÁO NGÀY {report_date}</b>\n"
+                f"🟢 <b>THỊ TRƯỜNG MỞ CỬA — {symbol}</b>\n"
+                f"⏰ <code>{time_str}</code>\n"
+                f"✅ Bot bắt đầu quét tín hiệu"
+            )
+
+    def notify_market_closed(self, symbol: str):
+        """Thông báo thị trường / phiên giao dịch đóng cửa."""
+        time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n🔴 [{symbol}] THỊ TRƯỜNG ĐÓNG CỬA | {time_str}")
+        self.logger.info(f"MARKET CLOSED | {symbol}")
+        if self._ready:
+            self._send(
+                f"🔴 <b>THỊ TRƯỜNG ĐÓNG CỬA — {symbol}</b>\n"
+                f"⏰ <code>{time_str}</code>\n"
+                f"⏸️ Bot tạm dừng giao dịch, chờ phiên tiếp theo"
+            )
+
+    def notify_btc_paused(self, balance: float, min_balance: float):
+        """BTCUSD tạm dừng vì số dư không đủ."""
+        time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"\n⚠️  BTCUSD TẠM DỪNG | Số dư ${balance:,.2f} < ${min_balance:,.0f}")
+        self.logger.warning(f"BTC PAUSED | Balance ${balance:.2f} < min ${min_balance:.0f}")
+        if self._ready:
+            self._send(
+                f"⚠️ <b>BTCUSD TẠM DỪNG — SỐ DƯ KHÔNG ĐỦ</b>\n"
+                f"⏰ <code>{time_str}</code>\n"
                 f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                f"{result_emoji} <b>P&L:</b>      <code>${daily_profit:+.2f}</code>\n"
-                f"✅ <b>Thắng:</b>    <code>{wins}</code>\n"
-                f"❌ <b>Thua:</b>     <code>{losses}</code>\n"
-                f"📊 <b>Tổng lệnh:</b><code>{total_trades}</code>\n"
-                f"🎯 <b>Win Rate:</b> <code>{win_rate:.1f}%</code>"
+                f"💰 Số dư hiện tại:  <code>${balance:,.2f}</code>\n"
+                f"📊 Yêu cầu tối thiểu: <code>${min_balance:,.0f}</code>\n"
+                f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"💡 Nạp thêm tiền để kích hoạt lại BTCUSD\n"
+                f"✅ Bot XAUUSD vẫn hoạt động bình thường"
             )
 
     # ─── CÁC THÔNG BÁO PHỤ ───────────────────────────────────────────────────
@@ -292,6 +365,106 @@ class Notifier:
         self.logger.error(f"ERROR | {msg}")
         if self._ready:
             self._send(f"🚨 <b>LỖI BOT</b>\n{msg}")
+
+    # ─── DAILY LIMIT INTERACTIVE ─────────────────────────────────────────────
+
+    def notify_daily_limit_interactive(self, daily_pnl_pct: float, limit_pct: float, daily_profit: float):
+        """Gửi thông báo interactive khi đạt daily limit — user chọn tiếp tục hay dừng."""
+        time_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        msg_text = (
+            f"🛑 <b>DAILY LOSS LIMIT — {SYMBOL}</b>\n"
+            f"⏰ <code>{time_str}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"📉 P&L hôm nay: <code>{daily_pnl_pct:+.2f}%</code>\n"
+            f"⚠️ Giới hạn: <code>-{limit_pct:.1f}%</code>\n"
+            f"💰 Lỗ: <code>${daily_profit:+.2f}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"⏸️ Bot tạm dừng giao dịch. Vẫn tiếp tục phân tích tín hiệu.\n\n"
+            f"<b>Bạn muốn làm gì?</b>"
+        )
+        keyboard = {"inline_keyboard": [[
+            {"text": "✅ Tiếp tục trade hôm nay", "callback_data": "daily_continue"},
+            {"text": "🛑 Dừng đến ngày mai",      "callback_data": "daily_stop"},
+        ]]}
+        print(f"\n🛑 DAILY LIMIT | {SYMBOL} | P&L: {daily_pnl_pct:.2f}%")
+        self.logger.warning(f"DAILY LIMIT HIT | {SYMBOL} | {daily_pnl_pct:.2f}% | ${daily_profit:.2f}")
+
+        if not self._ready:
+            return
+        url = self.TELEGRAM_API.format(token=self.token)
+        payload = {
+            "chat_id": self.chat_id, "text": msg_text,
+            "parse_mode": self.parse_mode, "reply_markup": keyboard,
+            "disable_web_page_preview": True,
+        }
+        for attempt in range(1, 4):
+            try:
+                r = requests.post(url, json=payload, timeout=10)
+                if r.status_code == 200:
+                    self._pending_callback = None
+                    self._start_callback_polling()
+                    return
+                self.logger.warning(f"Telegram daily limit (lần {attempt}): HTTP {r.status_code}")
+            except Exception as e:
+                self.logger.warning(f"Telegram daily limit (lần {attempt}): {e}")
+
+    def _start_callback_polling(self):
+        """Bắt đầu background thread polling Telegram getUpdates."""
+        if self._polling_active:
+            return
+        self._polling_active = True
+        t = threading.Thread(target=self._poll_updates, daemon=True, name="TelegramPoller")
+        t.start()
+        self.logger.info("TelegramPoller: Bắt đầu nhận callback từ user...")
+
+    def _poll_updates(self):
+        """Background thread: poll Telegram getUpdates để nhận inline keyboard callbacks."""
+        url = f"https://api.telegram.org/bot{self.token}/getUpdates"
+        while self._polling_active:
+            try:
+                params = {
+                    "timeout": 5, "offset": self._update_offset,
+                    "allowed_updates": ["callback_query"],
+                }
+                r = requests.get(url, params=params, timeout=10)
+                if r.status_code == 200:
+                    for update in r.json().get("result", []):
+                        self._update_offset = update["update_id"] + 1
+                        cb = update.get("callback_query", {})
+                        cb_data = cb.get("data", "")
+                        if cb_data in ("daily_continue", "daily_stop"):
+                            self._pending_callback = cb_data
+                            self._answer_callback(
+                                cb.get("id", ""),
+                                "✅ Bot tiếp tục giao dịch!" if cb_data == "daily_continue"
+                                else "🛑 Bot dừng đến ngày mai.",
+                            )
+                            self._polling_active = False
+                            self.logger.info(f"TelegramPoller: Nhận '{cb_data}' từ user")
+                            return
+            except Exception as e:
+                self.logger.debug(f"TelegramPoller: {e}")
+            _time.sleep(2)
+
+    def _answer_callback(self, callback_id: str, text: str):
+        """Dismiss loading indicator trên Telegram inline keyboard."""
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{self.token}/answerCallbackQuery",
+                json={"callback_query_id": callback_id, "text": text},
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    def get_pending_callback(self) -> Optional[str]:
+        """Trả về callback từ user ('daily_continue', 'daily_stop', hoặc None)."""
+        return self._pending_callback
+
+    def clear_pending_callback(self):
+        """Xóa callback sau khi đã xử lý."""
+        self._pending_callback = None
+        self._polling_active   = False
 
     # ─── GỬI TELEGRAM ────────────────────────────────────────────────────────
 

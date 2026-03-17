@@ -1,0 +1,10 @@
+#!/usr/bin/expect -f
+set password "Vuduybach2909@"
+set timeout 10
+
+spawn ssh root@72.62.76.54 "cd /opt/mt5bot && ./venv/bin/python -c 'import mt5_api; print(f\"HAS_MT5: {mt5_api._HAS_MT5}\")'"
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+}
+expect eof

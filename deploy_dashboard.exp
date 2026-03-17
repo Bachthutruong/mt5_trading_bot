@@ -1,0 +1,55 @@
+#!/usr/bin/expect -f
+set password "Vuduybach2909@"
+set timeout 120
+
+puts "\n=== Step 1/4: Copying Python bot files ==="
+spawn bash -c "sshpass -p '$password' scp *.py root@72.62.76.54:/opt/mt5bot/"
+expect eof
+
+puts "\n=== Step 2/4: Copying dashboard dist to VPS ==="
+spawn bash -c "sshpass -p '$password' scp -r dashboard/dist root@72.62.76.54:/opt/mt5bot/dashboard"
+expect eof
+
+puts "\n=== Step 3/4: Copying service and nginx configs ==="
+spawn bash -c "sshpass -p '$password' scp mt5bot-api.service root@72.62.76.54:/etc/systemd/system/"
+expect eof
+spawn bash -c "sshpass -p '$password' scp bot.jiudi.cloud.conf root@72.62.76.54:/etc/nginx/sites-available/bot.jiudi.cloud"
+expect eof
+
+puts "\n=== Step 4/4: Running setup on VPS ==="
+spawn ssh root@72.62.76.54 "
+  set -e
+  echo '--- Installing Python deps ---'
+  /opt/mt5bot/venv/bin/pip install fastapi uvicorn pandas -q
+
+  echo '--- Reload systemd & start mt5bot-api ---'
+  systemctl daemon-reload
+  systemctl enable mt5bot-api
+  systemctl restart mt5bot-api
+
+  echo '--- Enable nginx site ---'
+  ln -sf /etc/nginx/sites-available/bot.jiudi.cloud /etc/nginx/sites-enabled/bot.jiudi.cloud
+  nginx -t && systemctl reload nginx
+
+  echo '--- Setup HTTPS (certbot) ---'
+  if command -v certbot &>/dev/null; then
+    certbot --nginx -d bot.jiudi.cloud --non-interactive --agree-tos -m admin@jiudi.cloud --redirect || true
+  else
+    echo 'certbot not installed, install with: apt install certbot python3-certbot-nginx'
+  fi
+
+  echo '--- Restarting bots ---'
+  systemctl restart mt5bot@XAUUSD mt5bot@BTCUSD || true
+
+  echo '--- Status ---'
+  systemctl is-active mt5bot-api nginx
+"
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+    eof {}
+}
+expect eof
+
+puts "\n=== Deploy complete! Visit http://bot.jiudi.cloud ==="
+

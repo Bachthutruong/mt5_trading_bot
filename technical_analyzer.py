@@ -42,7 +42,7 @@ import pandas as pd
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple
 from logger import setup_logger
-from config import SYMBOL, TIMEFRAME, TIMEFRAME_HTF, INDICATOR_CONFIG, RISK_CONFIG, SIGNAL_CONFIG
+from config import SYMBOL, TIMEFRAME, TIMEFRAME_HTF, INDICATOR_CONFIG, RISK_CONFIG, SIGNAL_CONFIG, RANGE_CONFIG
 
 import mt5_api as mt5
 
@@ -52,6 +52,7 @@ class TechnicalSignal:
     """Kết quả phân tích kỹ thuật toàn diện v3.0."""
     direction: str              # "BUY", "SELL", "NEUTRAL"
     confirmations: int          # Số chỉ báo đồng thuận (0-9)
+    conflict_count: int         # Số chỉ báo NGƯỢC chiều (0-9) — càng cao = trade càng rủi ro
     total_score: int            # Điểm tổng hợp (0-100)
 
     # ── Tín hiệu từng chỉ báo ─────────────────────────────────────────────────
@@ -106,6 +107,35 @@ class TechnicalSignal:
     # ── Tóm tắt ───────────────────────────────────────────────────────────────
     summary: str
     score_breakdown: str        # [MỚI] Chi tiết điểm từng chỉ báo
+
+
+@dataclass
+class RangeAnalysis:
+    """Kết quả phân tích thị trường sideway (range trading)."""
+    is_ranging: bool            # True nếu đang sideway (ADX < threshold)
+    adx_value: float            # ADX hiện tại
+    support: float              # Mức hỗ trợ (swing low gần nhất)
+    resistance: float           # Mức kháng cự (swing high gần nhất)
+    range_width: float          # Chiều rộng range (resistance - support)
+    range_width_atr: float      # Range width tính theo ATR
+    near_support: bool          # Giá đang gần support (25% dưới range)
+    near_resistance: bool       # Giá đang gần resistance (25% trên range)
+    breakout_risk: bool         # True nếu phát hiện dấu hiệu breakout
+    breakout_reason: str        # Lý do breakout (vol spike / ADX rising)
+    current_price: float        # Giá hiện tại
+    atr_value: float            # ATR hiện tại
+    tp_buy: float               # TP cho lệnh BUY (45% range từ support)
+    tp_sell: float              # TP cho lệnh SELL (45% range từ resistance)
+    sl_buy: float               # SL cho lệnh BUY (0.8×ATR dưới support)
+    sl_sell: float              # SL cho lệnh SELL (0.8×ATR trên resistance)
+    closes_above_r: int = 0    # Số nến đóng trên resistance trong 5 nến gần nhất
+    closes_below_s: int = 0    # Số nến đóng dưới support trong 5 nến gần nhất
+    vol_ratio: float = 1.0     # Volume ratio hiện tại
+    plus_di: float = 0.0       # +DI hiện tại
+    minus_di: float = 0.0      # -DI hiện tại
+    touch_count_r: int = 0     # Số swing highs trong cluster resistance (S/R strength)
+    touch_count_s: int = 0     # Số swing lows trong cluster support
+    adx_delta: float = 0.0     # ADX[now] - ADX[5 candles ago] (trend tăng tốc hay giảm)
 
 
 class TechnicalAnalyzer:
@@ -193,7 +223,7 @@ class TechnicalAnalyzer:
         current_price = float(last["close"])
 
         # ── Phân tích từng chỉ báo ───────────────────────────────────────────
-        rsi_sig    = self._analyze_rsi(float(last["rsi"]))
+        rsi_sig    = self._analyze_rsi(float(last["rsi"]), float(prev["rsi"]))
         macd_sig   = self._analyze_macd(float(last["macd_hist"]), float(prev["macd_hist"]),
                                         float(last["macd_line"]), float(last["signal_line"]))
         ema_sig    = self._analyze_ema(current_price, float(last["ema_fast"]),
@@ -242,41 +272,233 @@ class TechnicalAnalyzer:
         fib_382, fib_500, fib_618 = self._calc_fibonacci(df)
 
         # ── Tính điểm tổng hợp ──────────────────────────────────────────────
+        # Phát hiện MACD crossover để phân biệt tín hiệu mạnh (crossover=15pts) vs yếu (10pts)
+        prev_macd = float(prev["macd_hist"])
+        curr_macd = float(last["macd_hist"])
+        macd_crossover = (prev_macd <= 0 < curr_macd) or (prev_macd >= 0 > curr_macd)
+
         buy_score, sell_score, breakdown = self._calculate_score(
             rsi_sig, macd_sig, ema_sig, bb_sig, stoch_sig,
             adx_sig, willr_sig, ms_sig, div_sig, vol_sig,
             htf_sig, pattern_sig, pattern_name,
             float(last["rsi"]), float(last["macd_hist"]),
             float(last["bb_pct_b"]), float(last["stoch_k"]),
-            willr_val, adx_val
+            willr_val, adx_val, macd_crossover
         )
 
+        # ── Over-extension detection: giá quá xa EMA200 → giảm điểm ─────────
+        # BTC thường duy trì 3-8% trên EMA200 trong uptrend — chỉ phạt khi thực sự extreme
+        ema200_val = float(last.get("ema_trend", 0))
+        if ema200_val > 0:
+            ext_pct = abs(current_price - ema200_val) / ema200_val * 100
+            above   = current_price > ema200_val
+            if ext_pct >= 8.0:
+                penalty = 10
+            elif ext_pct >= 5.0:
+                penalty = 5
+            else:
+                penalty = 0
+            if penalty:
+                if above:
+                    buy_score  = max(0, buy_score  - penalty)
+                    breakdown["OvExt"] = f"BUY-{penalty}({ext_pct:.1f}%↑EMA200)"
+                else:
+                    sell_score = max(0, sell_score - penalty)
+                    breakdown["OvExt"] = f"SELL-{penalty}({ext_pct:.1f}%↓EMA200)"
+            else:
+                breakdown["OvExt"] = f"OK({ext_pct:.1f}%)"
+
+        # ── ADX Trend Context Override v3.8 ──────────────────────────────────
+        # Khi ADX mạnh, oscillators ở extreme KHÔNG phải reversal mà là TREND MOMENTUM.
+        # RSI=16 trong SELL downtrend = giá rơi mạnh = SELL momentum, KHÔNG phải BUY reversal.
+        # QUAN TRỌNG: Ngưỡng ADX khác nhau cho BUY và SELL:
+        #   SELL: ADX>28 OK — oversold trong downtrend là momentum continuation (nguy hiểm thấp)
+        #   BUY:  ADX>35 bắt buộc — overbought trong uptrend ADX=28-35 là REVERSAL WARNING
+        #         Root cause: ADX=30 BUY + Stoch=74(SELL) bị flip thành BUY momentum (+6pt) →
+        #         buy_score inflate từ ~37→47 → pass threshold=45 → SL -$10.02
+        #         Fix v3.8: hạ ngưỡng BUY từ >28 → >35 (riêng biệt với SELL giữ >28)
+        if adx_val > 28 and adx_sig == "SELL":
+            # SELL: ADX>28 — oversold oscillators = SELL trend momentum (giá rơi mạnh là bình thường)
+            rsi_now   = float(last["rsi"])
+            stoch_now = float(last["stoch_k"])
+            pct_b_now = float(last["bb_pct_b"])
+            flip_log  = []
+            if rsi_sig == "BUY":
+                pts = 12 if rsi_now <= self.rsi_os else 7
+                buy_score  = max(0, buy_score  - pts)
+                sell_score = min(100, sell_score + pts)
+                flip_log.append(f"RSI↓{pts}")
+            if willr_sig == "BUY":
+                buy_score  = max(0, buy_score  - 8)
+                sell_score = min(100, sell_score + 8)
+                flip_log.append("WillR↓8")
+            if bb_sig == "BUY":
+                pts = 10 if pct_b_now <= 0.05 else 8 if pct_b_now <= 0.10 else 6
+                buy_score  = max(0, buy_score  - pts)
+                sell_score = min(100, sell_score + pts)
+                flip_log.append(f"BB↓{pts}")
+            if stoch_sig == "BUY":
+                pts = 10 if stoch_now <= self.stoch_osell else 6
+                buy_score  = max(0, buy_score  - pts)
+                sell_score = min(100, sell_score + pts)
+                flip_log.append(f"Stoch↓{pts}")
+            if flip_log:
+                breakdown["TrendCtx"] = f"SELL(ADX{adx_val:.0f}:{','.join(flip_log)})"
+        elif adx_val > 45 and adx_sig == "BUY":
+            # BUY: ADX>45 bắt buộc — chỉ flip khi trend CỰC mạnh (nâng 40→45 v5.16)
+            # ADX 28-45 BUY + Stoch/RSI overbought = REVERSAL WARNING
+            # Root cause: ADX=37.6 BUY, Stoch=89.3+WillR=-2.1 flip thành BUY momentum → SL -$12.81
+            rsi_now   = float(last["rsi"])
+            stoch_now = float(last["stoch_k"])
+            pct_b_now = float(last["bb_pct_b"])
+            flip_log  = []
+            if rsi_sig == "SELL":
+                pts = 12 if rsi_now >= self.rsi_ob else 7
+                sell_score = max(0, sell_score - pts)
+                buy_score  = min(100, buy_score  + pts)
+                flip_log.append(f"RSI↑{pts}")
+            if willr_sig == "SELL":
+                sell_score = max(0, sell_score - 8)
+                buy_score  = min(100, buy_score  + 8)
+                flip_log.append("WillR↑8")
+            if bb_sig == "SELL":
+                pts = 10 if pct_b_now >= 0.95 else 8 if pct_b_now >= 0.90 else 6
+                sell_score = max(0, sell_score - pts)
+                buy_score  = min(100, buy_score  + pts)
+                flip_log.append(f"BB↑{pts}")
+            if stoch_sig == "SELL":
+                pts = 10 if stoch_now >= self.stoch_obuy else 6
+                sell_score = max(0, sell_score - pts)
+                buy_score  = min(100, buy_score  + pts)
+                flip_log.append(f"Stoch↑{pts}")
+            if flip_log:
+                breakdown["TrendCtx"] = f"BUY(ADX{adx_val:.0f}:{','.join(flip_log)})"
+
         # ── Xác định hướng sơ bộ ────────────────────────────────────────────
-        min_score = SIGNAL_CONFIG.get("min_total_score", 50)
+        # Dùng min_direction_score (thấp hơn) để xác định hướng BUY/SELL.
+        # min_total_score (trade threshold) vẫn được kiểm tra sau ở _consensus().
+        # Tách biệt 2 threshold tránh tình trạng direction=NEUTRAL → confirmations=0
+        # dù các chỉ báo rõ ràng đang chỉ một hướng (ví dụ score=40 trên M5).
+        min_dir_score = SIGNAL_CONFIG.get("min_direction_score", 35)
         direction = "NEUTRAL"
         total_score = 0
 
-        if buy_score >= min_score and buy_score > sell_score:
+        if buy_score >= min_dir_score and buy_score > sell_score:
             direction = "BUY"
             total_score = buy_score
-        elif sell_score >= min_score and sell_score > buy_score:
+        elif sell_score >= min_dir_score and sell_score > buy_score:
             direction = "SELL"
             total_score = sell_score
         else:
             total_score = max(buy_score, sell_score)
 
-        # ── HTF Block: nếu HTF ngược hướng → vô hiệu hóa ────────────────────
+        # ── HTF: Counter-trend hoặc hard-block ───────────────────────────────
         if direction != "NEUTRAL" and SIGNAL_CONFIG.get("require_htf_confirmation", True):
             if htf_sig != "NEUTRAL" and htf_sig != direction:
-                self.logger.info(
-                    f"HTF-Block: Tín hiệu {direction} bị chặn bởi HTF={TIMEFRAME_HTF}({htf_sig})"
-                )
-                direction = "NEUTRAL"
+                allow_ct  = SIGNAL_CONFIG.get("allow_counter_trend", True)
+                ct_min    = SIGNAL_CONFIG.get("counter_trend_min_score", 65)
+                ct_rsi    = SIGNAL_CONFIG.get("counter_trend_rsi_extreme", 65)
+                ct_stoch  = SIGNAL_CONFIG.get("counter_trend_stoch_extreme", 72)
 
-        # ── Đếm confirmations (tất cả 9 chỉ báo) ────────────────────────────
+                rsi_val   = float(last["rsi"])
+                stoch_val = float(last["stoch_k"])
+
+                # Kiểm tra RSI/Stoch cực đoan (overbought/oversold ngược HTF)
+                rsi_extreme   = (direction == "SELL" and rsi_val >= ct_rsi) or \
+                                (direction == "BUY"  and rsi_val <= (100 - ct_rsi))
+                stoch_extreme = (direction == "SELL" and stoch_val >= ct_stoch) or \
+                                (direction == "BUY"  and stoch_val <= (100 - ct_stoch))
+
+                # Exception: ADX>45 strong M5 trend — bypass HTF block
+                # M5 breakdown/breakout với ADX=45+ là cực kỳ mạnh, có thể vượt qua H1 bias
+                # Root cause v1: XAUUSD ADX=48.9 -DI:38>>+DI:9.3 bị block vì H1=BUY
+                # Root cause v2: ADX=30 BUY + HTF=SELL → bypass (>30 quá thấp) → SL -$10.02
+                # Root cause v3: ADX=37.6 BUY + HTF=SELL → bypass (>35 quá thấp) → SL -$12.81
+                # Fix v3.9: nâng ngưỡng >35 → >40 — ADX 35-40 chưa đủ mạnh để override H1
+                # Fix v5.16: nâng ngưỡng >40 → >45 — USDJPY ADX=41.5+HTF=BUY bypass → SELL SL -$4.10
+                strong_m5_trend = adx_val > 45 and adx_sig == direction
+
+                if strong_m5_trend:
+                    self.logger.info(
+                        f"HTF-ADXOverride: {direction} theo ADX={adx_val:.0f}>45 "
+                        f"— bypass HTF={htf_sig} (very strong M5 trend)"
+                    )
+                elif allow_ct and total_score >= ct_min and (rsi_extreme or stoch_extreme):
+                    # Cho phép counter-trend nhưng phạt theo config (mặc định -5)
+                    ct_penalty = SIGNAL_CONFIG.get("counter_trend_penalty", 5)
+                    total_score = max(0, total_score - ct_penalty)
+                    self.logger.info(
+                        f"HTF-CounterTrend: {direction} ngược HTF={htf_sig} "
+                        f"— score={total_score} RSI={rsi_val:.1f} Stoch={stoch_val:.1f}"
+                    )
+                else:
+                    self.logger.info(
+                        f"HTF-Block: {direction} bị chặn bởi HTF={TIMEFRAME_HTF}({htf_sig}) "
+                        f"— score={total_score} rsi_ext={rsi_extreme} stoch_ext={stoch_extreme}"
+                    )
+                    direction = "NEUTRAL"
+
+        # ── Đếm confirmations VÀ conflicts (9 chỉ báo + Pattern) ────────────
+        # Fix v3.5: Thêm pattern_sig vào conflict count
+        # Pattern đại diện cho hành động giá gần nhất → phải được tính là tín hiệu xung đột
         all_sigs = [rsi_sig, macd_sig, ema_sig, bb_sig, stoch_sig,
-                    adx_sig, willr_sig, ms_sig, div_sig]
-        confirmations = all_sigs.count(direction) if direction != "NEUTRAL" else 0
+                    adx_sig, willr_sig, ms_sig, div_sig, pattern_sig]
+        if direction != "NEUTRAL":
+            confirmations  = all_sigs.count(direction)
+            opposite       = "SELL" if direction == "BUY" else "BUY"
+            conflict_count = all_sigs.count(opposite)
+
+            # ── Smart conflict: Oscillator extreme tự nhiên trong xu hướng ──
+            # Trong downtrend mạnh (SELL), RSI/Stoch/WillR cực kỳ oversold
+            # là BÌNH THƯỜNG — không phải tín hiệu phản kháng thực sự.
+            # Trong uptrend mạnh (BUY), RSI/Stoch/WillR cực kỳ overbought
+            # là rủi ro thực sự — GIỮ làm conflict.
+            if direction == "SELL" and conflict_count > 0:
+                rsi_raw   = float(last["rsi"])
+                stoch_raw = float(last["stoch_k"])
+                wr_raw    = float(last["willr"])
+                natural_oversold = sum([
+                    rsi_raw   <= self.rsi_os   and rsi_sig   == "BUY",
+                    stoch_raw <= self.stoch_osell and stoch_sig == "BUY",
+                    wr_raw    <= self.willr_os  and willr_sig  == "BUY",
+                ])
+                conflict_count = max(0, conflict_count - natural_oversold)
+
+            # ── Trend context confirmations v3.8 ─────────────────────────────
+            # Trong ADX mạnh, oscillators ở extreme = trend confirmations (không phải reversal)
+            # SELL: ADX>28 — oversold oscillators trong downtrend là momentum, giảm conflicts
+            # BUY:  ADX>35 — overbought oscillators trong uptrend chỉ valid khi trend RẤT mạnh
+            #       Fix v3.8: ADX=30 BUY + Stoch=74(SELL) từng được xóa khỏi conflicts → SAI
+            if adx_val > 28 and adx_sig in ("BUY", "SELL") and direction == adx_sig:
+                rsi_raw2   = float(last["rsi"])
+                stoch_raw2 = float(last["stoch_k"])
+                pct_b_raw2 = float(last["bb_pct_b"])
+                if direction == "SELL":
+                    # SELL: Keep at ADX>28 — oversold trong downtrend là trend continuation
+                    trend_conf = sum([
+                        rsi_sig   == "BUY" and rsi_raw2   <= self.rsi_os,
+                        willr_sig == "BUY",
+                        stoch_sig == "BUY" and stoch_raw2 <= self.stoch_osell,
+                        bb_sig    == "BUY" and pct_b_raw2 <= 0.2,
+                    ])
+                else:  # BUY
+                    # BUY: Only at ADX>45 — overbought trong uptrend chỉ là momentum khi ADX CỰC mạnh
+                    # Root cause v5.10: ADX=37.6 BUY, Stoch=89.3+WillR=-2.1 → trend_conf xóa conflict → SL -$12.81
+                    # Fix v5.16: nâng 40→45 cho nhất quán với HTF-ADXOverride
+                    if adx_val > 45:
+                        trend_conf = sum([
+                            rsi_sig   == "SELL" and rsi_raw2   >= self.rsi_ob,
+                            willr_sig == "SELL",
+                            stoch_sig == "SELL" and stoch_raw2 >= self.stoch_obuy,
+                            bb_sig    == "SELL" and pct_b_raw2 >= 0.8,
+                        ])
+                    else:
+                        trend_conf = 0  # ADX 28-45 BUY: không giảm conflicts cho overbought
+                confirmations  = min(9, confirmations + trend_conf)
+                conflict_count = max(0, conflict_count - trend_conf)
+        else:
+            confirmations  = 0
+            conflict_count = 0
 
         # ATR, SL, TP
         atr = float(last["atr"])
@@ -298,6 +520,7 @@ class TechnicalAnalyzer:
         result = TechnicalSignal(
             direction=direction,
             confirmations=confirmations,
+            conflict_count=conflict_count,
             total_score=total_score,
             # Signals
             rsi_signal=rsi_sig, macd_signal=macd_sig, ema_signal=ema_sig,
@@ -491,14 +714,28 @@ class TechnicalAnalyzer:
 
     # ─── PHÂN TÍCH TỪNG CHỈ BÁO ─────────────────────────────────────────────
 
-    def _analyze_rsi(self, rsi: float) -> str:
-        """RSI: quá bán → BUY, quá mua → SELL, momentum theo 50."""
-        if np.isnan(rsi):               return "NEUTRAL"
-        if rsi <= self.rsi_os:          return "BUY"
-        elif rsi >= self.rsi_ob:        return "SELL"
-        elif 40 <= rsi <= 60:           return "NEUTRAL"
-        elif rsi > 60:                  return "BUY"
-        else:                           return "SELL"
+    def _analyze_rsi(self, rsi: float, prev_rsi: float = 50.0) -> str:
+        """
+        RSI với momentum direction tại vùng biên 30-40 / 60-70.
+        v3.2: Bắt đảo chiều sớm khi RSI 60-70 rơi nhanh (>= 5pts/nến).
+          RSI 31 đang TĂNG → BUY (hồi phục từ oversold)
+          RSI 31 đang GIẢM → SELL (rơi sâu hơn)
+          RSI 65 rơi mạnh từ 70 → SELL (đảo chiều sớm)
+        """
+        if np.isnan(rsi):           return "NEUTRAL"
+        if rsi <= self.rsi_os:      return "BUY"    # <=30 oversold
+        if rsi >= self.rsi_ob:      return "SELL"   # >=70 overbought
+        if 40 <= rsi <= 60:         return "NEUTRAL" # midrange
+        if rsi > 60:
+            # Vùng 60-70: bullish momentum
+            # Nhưng nếu RSI đang rơi mạnh (≥5 pts) → đảo chiều sớm
+            if not np.isnan(prev_rsi) and (prev_rsi - rsi) >= 5:
+                return "SELL"   # Rơi nhanh từ overbought zone → sắp đảo chiều
+            return "BUY"    # Bullish momentum bình thường
+        # Vùng 30–40: dùng momentum để quyết định
+        if not np.isnan(prev_rsi) and rsi > prev_rsi:
+            return "BUY"    # RSI đang tăng, hồi phục từ oversold → BUY
+        return "SELL"       # RSI đang giảm, tiếp tục bearish → SELL
 
     def _analyze_macd(self, hist: float, prev_hist: float,
                       macd_line: float, signal: float) -> str:
@@ -523,25 +760,34 @@ class TechnicalAnalyzer:
 
     def _analyze_bb(self, price: float, upper: float, lower: float,
                     mid: float, pct_b: float) -> str:
-        """Bollinger Bands: %B và vị trí giá so với middle band."""
-        if np.isnan(pct_b):             return "NEUTRAL"
-        if pct_b <= 0.10:               return "BUY"
-        elif pct_b >= 0.90:             return "SELL"
-        elif pct_b < 0.40 and price > mid:  return "BUY"
-        elif pct_b > 0.60 and price < mid:  return "SELL"
-        elif price < mid:               return "SELL"
-        elif price > mid:               return "BUY"
-        return "NEUTRAL"
+        """
+        Bollinger Bands: %B xác định vị trí giá trong dải.
+        Fix v3.4: Vùng trung tính rộng 0.15-0.85 — tránh xung đột với tín hiệu trend.
+        Trong uptrend, giá thường ở pct_b=0.50-0.80 → NEUTRAL (không phải SELL).
+        Chỉ signal khi giá thực sự cực đoan (gần/ngoài band).
+        """
+        if np.isnan(pct_b):  return "NEUTRAL"
+        if pct_b <= 0.05:    return "BUY"    # Dưới lower band — oversold cực độ
+        elif pct_b >= 0.95:  return "SELL"   # Trên upper band — overbought cực độ
+        elif pct_b <= 0.15:  return "BUY"    # Rất gần lower band — oversold mạnh
+        elif pct_b >= 0.85:  return "SELL"   # Rất gần upper band — overbought mạnh
+        return "NEUTRAL"                      # Vùng giữa (0.15-0.85): trung tính
 
     def _analyze_stoch(self, k: float, d: float, prev_k: float) -> str:
-        """Stochastic: extreme zones + crossover + trend."""
+        """
+        Stochastic: extreme zones + crossover + momentum.
+        Fix v3.1: đối xứng hoàn toàn — K > D → BUY, K < D → SELL.
+        """
         if np.isnan(k) or np.isnan(d):  return "NEUTRAL"
-        if k < self.stoch_osell:        return "BUY"
-        if k > self.stoch_obuy:         return "SELL"
+        # Extreme zones (ưu tiên cao nhất)
+        if k < self.stoch_osell:        return "BUY"   # < 20 quá bán
+        if k > self.stoch_obuy:         return "SELL"  # > 80 quá mua
+        # Crossover tín hiệu mạnh
         if prev_k <= d and k > d:       return "BUY"
         if prev_k >= d and k < d:       return "SELL"
-        if k > d and k > 40:            return "BUY"
-        if k < d and k < 60:            return "SELL"
+        # Momentum: K so với D (ĐỐI XỨNG — fix asymmetry cũ)
+        if k > d:                       return "BUY"
+        if k < d:                       return "SELL"
         return "NEUTRAL"
 
     def _analyze_adx(self, adx: float, plus_di: float, minus_di: float) -> str:
@@ -564,13 +810,13 @@ class TechnicalAnalyzer:
         """
         Williams %R: -100 đến 0.
         <= -80: oversold → BUY | >= -20: overbought → SELL
+        Fix v3.5: Vùng -80 đến -20 = NEUTRAL. WillR ở giữa không đủ extreme
+        để xác định hướng — chỉ tín hiệu khi thực sự oversold/overbought.
         """
         if np.isnan(wr):                return "NEUTRAL"
-        if wr <= self.willr_os:         return "BUY"
-        elif wr >= self.willr_ob:       return "SELL"
-        elif wr < -50:                  return "BUY"
-        elif wr > -50:                  return "SELL"
-        return "NEUTRAL"
+        if wr <= self.willr_os:         return "BUY"    # <= -80 (extreme oversold)
+        elif wr >= self.willr_ob:       return "SELL"   # >= -20 (extreme overbought)
+        return "NEUTRAL"                                 # -80 đến -20: không đủ extreme
 
     def _analyze_volume(self, vol_ratio: float) -> str:
         """Volume: phân loại khối lượng so với trung bình."""
@@ -739,7 +985,7 @@ class TechnicalAnalyzer:
                 cl3 > o3 and cl2 > o2 and cl1 > o1 and   # 3 nến đều xanh
                 cl1 > cl2 > cl3 and                        # Mỗi nến đóng cao hơn
                 o1 > o2 > o3 and                           # Mỗi nến mở cao hơn
-                body1 > atr * 0.3 and body2 > atr * 0.3): # Thân nến đủ lớn
+                body1 > atr * 0.3 and body2 > atr * 0.3 and body3 > atr * 0.3):  # Cả 3 thân đủ lớn
             return "Three White Soldiers", "BUY"
 
         # Three Black Crows (3 nến đỏ giảm dần)
@@ -747,7 +993,7 @@ class TechnicalAnalyzer:
                 cl3 < o3 and cl2 < o2 and cl1 < o1 and   # 3 nến đều đỏ
                 cl1 < cl2 < cl3 and                        # Mỗi nến đóng thấp hơn
                 o1 < o2 < o3 and                           # Mỗi nến mở thấp hơn
-                body1 > atr * 0.3 and body2 > atr * 0.3):
+                body1 > atr * 0.3 and body2 > atr * 0.3 and body3 > atr * 0.3):  # Cả 3 thân đủ lớn
             return "Three Black Crows", "SELL"
 
         # Bullish Engulfing
@@ -824,10 +1070,10 @@ class TechnicalAnalyzer:
         if (abs(h1 - h2) < atr * 0.1 and cl2 > o2 and cl1 < o1):
             return "Tweezer Top", "SELL"
 
-        # Doji
+        # Doji — thân nến rất nhỏ = do dự, không có hướng rõ ràng
+        # Fix: trả về NEUTRAL thay vì đoán hướng từ nến trước (không đáng tin cậy)
         if range1 > 0 and body1 <= 0.1 * range1:
-            direction = "BUY" if cl2 < o2 else "SELL"
-            return "Doji", direction
+            return "Doji", "NEUTRAL"
 
         return "None", "NEUTRAL"
 
@@ -836,7 +1082,8 @@ class TechnicalAnalyzer:
     def _calculate_score(self, rsi_sig, macd_sig, ema_sig, bb_sig, stoch_sig,
                          adx_sig, willr_sig, ms_sig, div_sig, vol_sig,
                          htf_sig, pattern_sig, pattern_name,
-                         rsi_val, macd_hist, pct_b, stoch_k, willr_val, adx_val):
+                         rsi_val, macd_hist, pct_b, stoch_k, willr_val, adx_val,
+                         macd_crossover: bool = False):
         """
         Tính điểm BUY và SELL độc lập (0-100) v3.0.
 
@@ -871,14 +1118,18 @@ class TechnicalAnalyzer:
             breakdown["RSI"] = "N"
 
         # MACD (15 pts max)
+        # Crossover (đường cắt zero-line) = tín hiệu mạnh nhất → 15 pts
+        # Momentum tiếp diễn (histogram cùng chiều, không cắt) → 10 pts
         if macd_sig == "BUY":
-            pts = 15 if abs(macd_hist) > 0 else 10
-            buy_pts += pts; breakdown["MACD"] = f"BUY+{pts}"
+            pts = 15 if macd_crossover else 10
+            tag = f"cross,h={macd_hist:+.4f}" if macd_crossover else f"h={macd_hist:+.4f}"
+            buy_pts += pts; breakdown["MACD"] = f"BUY+{pts}({tag})"
         elif macd_sig == "SELL":
-            pts = 15 if abs(macd_hist) > 0 else 10
-            sell_pts += pts; breakdown["MACD"] = f"SELL+{pts}"
+            pts = 15 if macd_crossover else 10
+            tag = f"cross,h={macd_hist:+.4f}" if macd_crossover else f"h={macd_hist:+.4f}"
+            sell_pts += pts; breakdown["MACD"] = f"SELL+{pts}({tag})"
         else:
-            breakdown["MACD"] = "N"
+            breakdown["MACD"] = f"N(h={macd_hist:+.4f})"
 
         # EMA (15 pts max)
         if ema_sig == "BUY":
@@ -888,15 +1139,19 @@ class TechnicalAnalyzer:
         else:
             breakdown["EMA"] = "N"
 
-        # BB (10 pts max)
+        # BB (10 pts max) — gradient theo khoảng cách tới band
         if bb_sig == "BUY":
-            pts = 10 if pct_b <= 0.05 else 6
-            buy_pts += pts; breakdown["BB"] = f"BUY+{pts}"
+            if pct_b <= 0.05:   pts = 10   # Dưới lower band — cực kỳ oversold
+            elif pct_b <= 0.10: pts = 8    # Chạm lower band — oversold mạnh
+            else:               pts = 6    # Gần lower band — nhẹ
+            buy_pts += pts; breakdown["BB"] = f"BUY+{pts}(%B:{pct_b:.2f})"
         elif bb_sig == "SELL":
-            pts = 10 if pct_b >= 0.95 else 6
-            sell_pts += pts; breakdown["BB"] = f"SELL+{pts}"
+            if pct_b >= 0.95:   pts = 10   # Trên upper band — cực kỳ overbought
+            elif pct_b >= 0.90: pts = 8    # Chạm upper band — overbought mạnh
+            else:               pts = 6    # Gần upper band — nhẹ
+            sell_pts += pts; breakdown["BB"] = f"SELL+{pts}(%B:{pct_b:.2f})"
         else:
-            breakdown["BB"] = "N"
+            breakdown["BB"] = f"N(%B:{pct_b:.2f})"
 
         # Stochastic (10 pts max)
         if stoch_sig == "BUY":
@@ -919,12 +1174,12 @@ class TechnicalAnalyzer:
             breakdown["ADX"] = f"N(ADX:{adx_val:.0f})"
 
         # Williams %R (8 pts max) [MỚI]
+        # Fix v3.5: _analyze_willr() chỉ trả về BUY khi <=−80, SELL khi >=−20
+        # → Luôn là extreme signal = 8 pts (dead branch 2pts đã xóa)
         if willr_sig == "BUY":
-            pts = 8 if willr_val <= self.willr_os else 5
-            buy_pts += pts; breakdown["WillR"] = f"BUY+{pts}"
+            buy_pts += 8; breakdown["WillR"] = "BUY+8"
         elif willr_sig == "SELL":
-            pts = 8 if willr_val >= self.willr_ob else 5
-            sell_pts += pts; breakdown["WillR"] = f"SELL+{pts}"
+            sell_pts += 8; breakdown["WillR"] = "SELL+8"
         else:
             breakdown["WillR"] = "N"
 
@@ -945,12 +1200,20 @@ class TechnicalAnalyzer:
             breakdown["Div"] = "N"
 
         # HTF (10 pts max)
+        # Fix v3.4: HTF NEUTRAL = không chặn = cộng nhẹ +3 cho hướng đang dẫn
+        # Thay vì 0 pts (old) — tránh thiếu hụt 10 pts khi H1 đang sideways nhưng không oppose
         if htf_sig == "BUY":
             buy_pts += 10; breakdown["HTF"] = "BUY+10"
         elif htf_sig == "SELL":
             sell_pts += 10; breakdown["HTF"] = "SELL+10"
         else:
-            breakdown["HTF"] = "N"
+            # HTF trung tính: không chặn → thưởng nhẹ cho hướng đang dẫn
+            if buy_pts > sell_pts:
+                buy_pts += 3; breakdown["HTF"] = "N→BUY+3"
+            elif sell_pts > buy_pts:
+                sell_pts += 3; breakdown["HTF"] = "N→SELL+3"
+            else:
+                breakdown["HTF"] = "N"
 
         # Candlestick Pattern (12 pts max) — v3.0 thêm mẫu mạnh hơn
         strong_patterns = [
@@ -990,10 +1253,11 @@ class TechnicalAnalyzer:
             else:
                 breakdown["Vol"] = "HIGH"
         elif vol_sig == "LOW":
-            # Khối lượng thấp → giảm tin cậy tín hiệu
-            buy_pts  = max(0, buy_pts  - 3)
-            sell_pts = max(0, sell_pts - 3)
-            breakdown["Vol"] = "LOW-3"
+            # Khối lượng thấp → giảm tin cậy nhẹ (fix v3.4: -3→-2 tránh cliff effect)
+            # Cliff effect cũ: score=36 → -3 = 33 → dưới min_dir=35 → NEUTRAL dù 6 indicator khớp
+            buy_pts  = max(0, buy_pts  - 2)
+            sell_pts = max(0, sell_pts - 2)
+            breakdown["Vol"] = "LOW-2"
         else:
             breakdown["Vol"] = "NORM"
 
@@ -1030,24 +1294,37 @@ class TechnicalAnalyzer:
     # ─── SL/TP THÔNG MINH ─────────────────────────────────────────────────────
 
     def _sl_tp(self, price: float, direction: str, atr: float, df: pd.DataFrame):
-        """SL/TP dựa trên ATR, điều chỉnh theo Support/Resistance gần nhất."""
+        """
+        SL/TP dựa trên ATR, điều chỉnh theo Support/Resistance gần nhất.
+        Cap SL tối đa 2.5×ATR để tránh R:R quá xấu khi S/R quá xa.
+        """
         support, resistance = self._calc_sr(df)
-        sl_dist = atr * self.atr_sl_mult
-        tp_dist = atr * self.atr_tp_mult
+        sl_dist  = atr * self.atr_sl_mult   # Base: 1.5 × ATR
+        tp_dist  = atr * self.atr_tp_mult   # Base: 1.5 × ATR → R:R = 1.0 (TP gần hơn, hit rate cao)
+        max_sl   = atr * 2.5                # Giới hạn: không vượt quá 2.5 × ATR
 
         if direction == "BUY":
             sl = price - sl_dist
+            # Đẩy SL xuống dưới support nếu support cao hơn SL hiện tại
             if sl > support:
                 sl = min(sl, support - 0.2 * atr)
+            # Giới hạn SL không xa quá 2.5 × ATR (tránh R:R xấu)
+            sl = max(sl, price - max_sl)
+
             tp = price + tp_dist
             if tp > resistance:
                 adjusted_tp = resistance - 0.1 * atr
                 if (adjusted_tp - price) >= max(atr, (price - sl) * 0.8):
                     tp = adjusted_tp
+
         elif direction == "SELL":
             sl = price + sl_dist
+            # Đẩy SL lên trên resistance nếu resistance thấp hơn SL hiện tại
             if sl < resistance:
                 sl = max(sl, resistance + 0.2 * atr)
+            # Giới hạn SL không xa quá 2.5 × ATR
+            sl = min(sl, price + max_sl)
+
             tp = price - tp_dist
             if tp < support:
                 adjusted_tp = support + 0.1 * atr
@@ -1093,3 +1370,315 @@ class TechnicalAnalyzer:
             parts.append("BB-SQUEEZE!")
 
         return " | ".join(parts) if parts else "Không có tín hiệu rõ ràng"
+
+    # ─── RANGE TRADING ANALYSIS ───────────────────────────────────────────────
+
+    @staticmethod
+    def _cluster_swing_levels(levels: list, tol_abs: float, prefer: str = "high"):
+        """
+        Group swing levels within tol_abs (absolute price) tolerance.
+        prefer='high' → chọn cluster có average cao nhất (resistance).
+        prefer='low'  → chọn cluster có average thấp nhất (support).
+        Ưu tiên cluster >= 2 touches (S/R được test nhiều lần = mạnh hơn).
+        Trả về (level: float, touch_count: int).
+        v5.27: Thay thế max/min đơn giản bằng density-based level selection.
+        """
+        if not levels:
+            return None, 0
+        clusters: list = []
+        for lvl in sorted(levels):
+            placed = False
+            for cluster in clusters:
+                if abs(lvl - cluster[0]) <= tol_abs:
+                    cluster.append(lvl)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([lvl])
+
+        # Ưu tiên cluster có >= 2 touches (level được test nhiều lần = hỗ trợ/kháng cự mạnh)
+        strong = [c for c in clusters if len(c) >= 2]
+        pool = strong if strong else clusters
+
+        if prefer == "high":
+            best = max(pool, key=lambda c: sum(c) / len(c))
+        else:
+            best = min(pool, key=lambda c: sum(c) / len(c))
+
+        return float(sum(best) / len(best)), len(best)
+
+    def analyze_sideways_range(self) -> Optional[RangeAnalysis]:
+        """
+        Phân tích thị trường sideway để tìm cơ hội range trading.
+        Trả về RangeAnalysis nếu ADX < threshold, None nếu không đủ dữ liệu.
+        """
+        cfg = RANGE_CONFIG
+        if not cfg.get("enabled", True):
+            return None
+
+        lookback = cfg.get("lookback_candles", 50)
+        # Lấy thêm 20 nến để tính ATR/ADX chính xác
+        df = self._get_candles(TIMEFRAME, lookback + 20)
+        if df is None or len(df) < lookback:
+            self.logger.warning("analyze_sideways_range: Không đủ dữ liệu nến")
+            return None
+
+        df = self._calc_all(df)
+        last = df.iloc[-1]
+
+        adx_val = float(last.get("adx", 0))
+        atr_val = float(last.get("atr", 0))
+        current_price = float(last["close"])
+
+        if atr_val <= 0:
+            return None
+
+        # ── Phát hiện swing high / swing low từ lookback_candles nến ─────────
+        recent = df.iloc[-(lookback):]
+        highs = recent["high"].values
+        lows = recent["low"].values
+
+        # Swing high: nến có high cao nhất trong cửa sổ 5 nến mỗi bên
+        swing_highs = []
+        swing_lows = []
+        window = 5
+        for i in range(window, len(highs) - window):
+            if highs[i] == max(highs[i - window: i + window + 1]):
+                swing_highs.append(highs[i])
+            if lows[i] == min(lows[i - window: i + window + 1]):
+                swing_lows.append(lows[i])
+
+        # Yêu cầu tối thiểu min_swing_touches điểm để xác nhận range hợp lệ
+        min_touches = cfg.get("min_swing_touches", 2)
+        if len(swing_highs) < min_touches or len(swing_lows) < min_touches:
+            self.logger.info(
+                f"   [Range] Không đủ swing points (H:{len(swing_highs)}/L:{len(swing_lows)} < {min_touches}) — bỏ qua range"
+            )
+            return None
+
+        # Lấy S/R — v5.27: Density clustering thay vì max/min đơn giản
+        # Tìm cluster swing level được test nhiều lần nhất (S/R mạnh hơn khi nhiều touches)
+        # Root cause v5.19: max/min lấy extreme point 1 lần touch → kém chính xác
+        # Cluster tolerance = 0.4×ATR (gộp swings gần nhau, đủ cho cả XAUUSD/USDJPY)
+        cluster_tol = atr_val * 0.4
+        resistance, touch_r = self._cluster_swing_levels(swing_highs, cluster_tol, prefer="high")
+        support,    touch_s = self._cluster_swing_levels(swing_lows,  cluster_tol, prefer="low")
+        if resistance is None or support is None:
+            return None
+
+        if resistance <= support:
+            return None
+
+        range_width = resistance - support
+        range_width_atr = range_width / atr_val
+
+        # ── Kiểm tra range có hợp lệ không (không quá hẹp, không quá rộng) ──
+        min_w = cfg.get("min_width_atr", 1.5)
+        max_w = cfg.get("max_width_atr", 8.0)
+        if range_width_atr < min_w or range_width_atr > max_w:
+            self.logger.info(
+                f"   [Range] Width={range_width_atr:.2f}×ATR ngoài [{min_w},{max_w}] "
+                f"(S={support:.5f} R={resistance:.5f} ATR={atr_val:.5f}) — bỏ qua"
+            )
+            return None
+
+        # ── Xác định giá đang ở đâu trong range ─────────────────────────────
+        proximity_pct = cfg.get("proximity_pct", 0.25)
+        proximity_abs = range_width * proximity_pct
+
+        # v5.19: Thêm upper/lower bound — price phải AT hoặc BELOW resistance (không SELL khi đã trên R)
+        # Root cause: entry 159.302 > resistance 159.288 → SELL vào breakout → SL -$1.76 (0 phút!)
+        price_near_support    = (support <= current_price <= support + proximity_abs)
+        price_near_resistance = (resistance - proximity_abs <= current_price <= resistance)
+
+        # ── Kiểm tra recent breakout: nếu close gần đây đã vượt S/R → breakout ──
+        # Phát hiện sớm: 2+ nến đóng trên resistance → không còn ranging tại mức này
+        recent5_closes = recent["close"].values[-5:]
+        closes_above_r = sum(1 for c in recent5_closes if c > resistance)
+        closes_below_s = sum(1 for c in recent5_closes if c < support)
+
+        # ── Oscillator confirmation (không BUY khi đang overbought ở support) ─
+        rsi_val = float(last.get("rsi", 50))
+        stoch_k = float(last.get("stoch_k", 50))
+
+        stoch_buy_max  = cfg.get("stoch_buy_max", 50)
+        stoch_sell_min = cfg.get("stoch_sell_min", 50)
+        rsi_buy_max    = cfg.get("rsi_buy_max", 55)
+        rsi_sell_min   = cfg.get("rsi_sell_min", 45)
+
+        osc_confirms_buy  = (stoch_k <= stoch_buy_max)  and (rsi_val <= rsi_buy_max)
+        osc_confirms_sell = (stoch_k >= stoch_sell_min) and (rsi_val >= rsi_sell_min)
+
+        # ── DI direction check — không SELL khi +DI >> -DI (bullish momentum) ─
+        # Root cause: +DI=28.8 >> -DI=16.2 khi entry SELL → giá breakout → SL hit
+        plus_di  = float(last.get("plus_di",  0))
+        minus_di = float(last.get("minus_di", 0))
+        di_threshold = 1.1  # +DI > 1.1×(-DI) = bullish momentum, không SELL (tightened from 1.3 — v5.20)
+        di_ok_for_sell = not (plus_di > minus_di * di_threshold)
+        di_ok_for_buy  = not (minus_di > plus_di * di_threshold)
+
+        # ── Candle direction confirmation (1 trong 2 nến cuối phải confirm) ──
+        # Không SELL tại resistance nếu nến đang bullish (giá đang tăng)
+        if len(df) >= 2:
+            prev_row = df.iloc[-2]
+            last_candle_bearish = float(last["close"]) < float(last["open"])
+            prev_candle_bearish = float(prev_row["close"]) < float(prev_row["open"])
+            last_candle_bullish = float(last["close"]) > float(last["open"])
+            prev_candle_bullish = float(prev_row["close"]) > float(prev_row["open"])
+            candle_confirms_sell = last_candle_bearish or prev_candle_bearish
+            candle_confirms_buy  = last_candle_bullish or prev_candle_bullish
+        else:
+            candle_confirms_sell = True
+            candle_confirms_buy  = True
+
+        near_support    = price_near_support    and osc_confirms_buy  and di_ok_for_buy  and candle_confirms_buy
+        near_resistance = price_near_resistance and osc_confirms_sell and di_ok_for_sell and candle_confirms_sell
+
+        # ── H1 trend filter — không SELL range khi H1 bullish, không BUY range khi H1 bearish ──
+        # Root cause v5.20: USDJPY H1=BUY uptrend liên tục → 3 range SELL losses liên tiếp
+        # Mỗi "resistance" chỉ là đỉnh tạm thời trong uptrend — giá tiếp tục tăng cao hơn
+        htf_ema_fast = htf_ema_slow = 0.0
+        try:
+            htf_df = self._get_candles(TIMEFRAME_HTF, 40)
+            if htf_df is not None and len(htf_df) >= 30:
+                htf_df = self._calc_all(htf_df)
+                htf_last = htf_df.iloc[-1]
+                htf_ema_fast = float(htf_last.get("ema_fast", 0) or 0)
+                htf_ema_slow = float(htf_last.get("ema_slow", 0) or 0)
+        except Exception:
+            pass
+        if htf_ema_fast > 0 and htf_ema_slow > 0:
+            if near_resistance and htf_ema_fast > htf_ema_slow:
+                near_resistance = False
+                self.logger.info(
+                    f"   [Range] SELL chặn: H1 EMA bullish "
+                    f"(ema_fast={htf_ema_fast:.5f} > ema_slow={htf_ema_slow:.5f})"
+                )
+            if near_support and htf_ema_fast < htf_ema_slow:
+                near_support = False
+                self.logger.info(
+                    f"   [Range] BUY chặn: H1 EMA bearish "
+                    f"(ema_fast={htf_ema_fast:.5f} < ema_slow={htf_ema_slow:.5f})"
+                )
+
+        if price_near_support and not osc_confirms_buy:
+            self.logger.info(
+                f"   [Range] Gần support nhưng osc overbought "
+                f"(Stoch={stoch_k:.1f}>{stoch_buy_max} or RSI={rsi_val:.1f}>{rsi_buy_max}) → BUY chặn"
+            )
+        if price_near_resistance and not osc_confirms_sell:
+            self.logger.info(
+                f"   [Range] Gần resistance nhưng osc oversold "
+                f"(Stoch={stoch_k:.1f}<{stoch_sell_min} or RSI={rsi_val:.1f}<{rsi_sell_min}) → SELL chặn"
+            )
+        if price_near_support and osc_confirms_buy and not di_ok_for_buy:
+            self.logger.info(
+                f"   [Range] Gần support nhưng -DI momentum bearish "
+                f"(-DI={minus_di:.1f} > +DI={plus_di:.1f}×{di_threshold}) → BUY chặn"
+            )
+        if price_near_resistance and osc_confirms_sell and not di_ok_for_sell:
+            self.logger.info(
+                f"   [Range] Gần resistance nhưng +DI momentum bullish "
+                f"(+DI={plus_di:.1f} > -DI={minus_di:.1f}×{di_threshold}) → SELL chặn"
+            )
+        if price_near_resistance and osc_confirms_sell and di_ok_for_sell and not candle_confirms_sell:
+            self.logger.info(
+                f"   [Range] Gần resistance nhưng 2 nến cuối đều bullish → SELL chặn"
+            )
+        if price_near_support and osc_confirms_buy and di_ok_for_buy and not candle_confirms_buy:
+            self.logger.info(
+                f"   [Range] Gần support nhưng 2 nến cuối đều bearish → BUY chặn"
+            )
+
+        # ── Phát hiện breakout risk ─────────────────────────────────────────
+        breakout_risk = False
+        breakout_reason = ""
+
+        # 1) Volume spike: vol_ratio ≥ breakout_vol_mult × 1
+        vol_ratio = float(last.get("vol_ratio", 1.0))
+        vol_mult = cfg.get("breakout_vol_mult", 1.8)
+        if vol_ratio >= vol_mult:
+            breakout_risk = True
+            breakout_reason = f"Vol spike {vol_ratio:.2f}×avg"
+
+        # 2) ADX rising rapidly (>= 5 pts trong 5 nến)
+        if len(df) >= 6:
+            adx_5ago = float(df.iloc[-6].get("adx", adx_val))
+            adx_rise = adx_val - adx_5ago
+            adx_rising_thresh = cfg.get("breakout_adx_rising", 5.0)
+            if adx_rise >= adx_rising_thresh:
+                breakout_risk = True
+                breakout_reason = (breakout_reason + f" | " if breakout_reason else "") + \
+                                  f"ADX tăng +{adx_rise:.1f} pts/5 nến"
+
+        # 3) Giá đã thoát khỏi range (current price)
+        if current_price > resistance or current_price < support:
+            # v5.19: Hạ từ resistance+0.3×ATR → resistance. Giá TRÊN resistance = breakout
+            # Root cause: entry 159.302 > resistance 159.288 (0.014 trên) → không bị detect
+            # vì threshold 159.288+0.3×0.066=159.308, còn 159.302 < 159.308 → pass wrongly
+            breakout_risk = True
+            breakout_reason = (breakout_reason + " | " if breakout_reason else "") + "Giá thoát range"
+
+        # 4) Recent closes vượt resistance/support (early breakout detection)
+        # v5.19: Nếu 2+ nến đóng cửa TRÊN resistance → không còn ranging tại mức này
+        if closes_above_r >= 2:
+            breakout_risk = True
+            breakout_reason = (breakout_reason + " | " if breakout_reason else "") + \
+                              f"{closes_above_r}/5 nến đóng trên R"
+        if closes_below_s >= 2:
+            breakout_risk = True
+            breakout_reason = (breakout_reason + " | " if breakout_reason else "") + \
+                              f"{closes_below_s}/5 nến đóng dưới S"
+
+        # ── ADX delta: trend tăng tốc hay giảm tốc? ─────────────────────────
+        # Dùng cho breakout detection: ADX rising = breakout có momentum
+        adx_delta = 0.0
+        if len(df) >= 6:
+            adx_delta = adx_val - float(df.iloc[-6].get("adx", adx_val))
+
+        # ── Tính TP / SL ──────────────────────────────────────────────────────
+        tp_pct = cfg.get("tp_pct", 0.45)
+        sl_atr_mult = cfg.get("sl_atr_mult", 0.8)
+
+        tp_buy = support + range_width * tp_pct          # BUY TP = support + 45% range
+        sl_buy = support - atr_val * sl_atr_mult          # BUY SL = support - 0.8×ATR
+        tp_sell = resistance - range_width * tp_pct       # SELL TP = resistance - 45% range
+        sl_sell = resistance + atr_val * sl_atr_mult      # SELL SL = resistance + 0.8×ATR
+
+        is_ranging = adx_val < cfg.get("adx_threshold", 20)
+
+        self.logger.info(
+            f"RangeAnalysis: ADX={adx_val:.1f}({'ranging' if is_ranging else 'trending'}) Δ{adx_delta:+.1f} "
+            f"+DI={plus_di:.1f}/-DI={minus_di:.1f} "
+            f"S={support:.5f}({touch_s}T) R={resistance:.5f}({touch_r}T) W={range_width_atr:.1f}×ATR "
+            f"RSI={rsi_val:.1f} Stoch={stoch_k:.1f} "
+            f"Near={'S✓' if near_support else 'S✗' if price_near_support else 'R✓' if near_resistance else 'R✗' if price_near_resistance else 'mid'} "
+            f"Breakout={'YES:'+breakout_reason if breakout_risk else 'NO'}"
+        )
+
+        return RangeAnalysis(
+            is_ranging=is_ranging,
+            adx_value=adx_val,
+            support=support,
+            resistance=resistance,
+            range_width=range_width,
+            range_width_atr=range_width_atr,
+            near_support=near_support,
+            near_resistance=near_resistance,
+            breakout_risk=breakout_risk,
+            breakout_reason=breakout_reason,
+            current_price=current_price,
+            atr_value=atr_val,
+            tp_buy=tp_buy,
+            tp_sell=tp_sell,
+            sl_buy=sl_buy,
+            sl_sell=sl_sell,
+            closes_above_r=closes_above_r,
+            closes_below_s=closes_below_s,
+            vol_ratio=vol_ratio,
+            plus_di=plus_di,
+            minus_di=minus_di,
+            touch_count_r=touch_r,
+            touch_count_s=touch_s,
+            adx_delta=adx_delta,
+        )

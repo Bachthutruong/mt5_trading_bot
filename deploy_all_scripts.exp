@@ -9,7 +9,7 @@ expect {
 }
 expect eof
 
-spawn ssh root@72.62.76.54 "systemctl restart mt5bot@XAUUSD mt5bot@BTCUSD"
+spawn ssh root@72.62.76.54 "find /opt/mt5bot -name '__pycache__' -exec rm -rf {} + && systemctl stop mt5bot@BTCUSD 2>/dev/null || true && systemctl restart mt5bot@XAUUSD mt5bot@USDJPY mt5bot-api"
 expect {
     "yes/no" { send "yes\r"; exp_continue }
     "password:" { send "$password\r" }

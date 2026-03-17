@@ -1,0 +1,10 @@
+#!/usr/bin/expect -f
+set password "Vuduybach2909@"
+set timeout 10
+
+spawn ssh root@72.62.76.54 "journalctl -u mt5bot-api -n 50 --no-pager"
+expect {
+    "yes/no" { send "yes\r"; exp_continue }
+    "password:" { send "$password\r" }
+}
+expect eof

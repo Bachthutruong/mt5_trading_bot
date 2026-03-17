@@ -97,9 +97,20 @@ class RiskManager:
         if sl_dist == 0:
             return self._bad("SL trùng với giá vào")
 
-        sl_ticks = sl_dist / tick_size
         risk_amount = balance * self.risk_pct
-        raw_lot = risk_amount / (sl_ticks * tick_value)
+
+        # ── pip_value_per_lot override (fix MetaAPI tick_value sai 10x cho XAUUSD) ──
+        # MetaAPI trả tickValue=$10 cho COMEX 0.10-tick nhưng code dùng tick_size=0.01 (spot)
+        # → sl_ticks = sl_dist/0.01 = 10× thực tế → risk = 10× thực → dùng override khi có
+        pip_override = RISK_CONFIG.get("pip_value_per_lot")
+        if pip_override and pip_override > 0:
+            # Dùng công thức trực tiếp: risk = sl_dist × lot × pip_value_per_lot
+            raw_lot = risk_amount / (sl_dist * pip_override)
+            use_pip_override = True
+        else:
+            sl_ticks = sl_dist / tick_size
+            raw_lot = risk_amount / (sl_ticks * tick_value)
+            use_pip_override = False
 
         # Làm tròn xuống theo volume_step
         if volume_step > 0:
@@ -107,10 +118,66 @@ class RiskManager:
         else:
             lot = round(raw_lot, 2)
 
-        lot = max(self.min_lot, min(self.max_lot, lot))
+        # ── Kiểm tra an toàn tài khoản nhỏ ──────────────────────────────────
+        # Nếu lot tính được < min_lot, kiểm tra xem dùng min_lot có an toàn không
+        if lot < self.min_lot:
+            if use_pip_override:
+                min_lot_risk = sl_dist * pip_override * self.min_lot
+            else:
+                min_lot_risk = sl_ticks * tick_value * self.min_lot
+            # Cho phép tối đa max_single_trade_risk_pct% vốn (mặc định 8%)
+            # Ví dụ: $50 → max $4.00; $100 → max $8.00
+            max_risk_pct = RISK_CONFIG.get("max_single_trade_risk_pct", 8.0) / 100.0
+            max_allowed_risk = balance * max_risk_pct
+            if min_lot_risk > max_allowed_risk:
+                min_balance_needed = min_lot_risk / max_risk_pct
+                return self._bad(
+                    f"Tài khoản ${balance:.0f} quá nhỏ — "
+                    f"min_lot {self.min_lot} tốn ${min_lot_risk:.2f} "
+                    f"({min_lot_risk/balance*100:.1f}% vốn, tối đa {max_risk_pct*100:.0f}%). "
+                    f"Cần ít nhất ${min_balance_needed:.0f} để vào lệnh an toàn."
+                )
+            # min_lot chấp nhận được — dùng nhưng log cảnh báo
+            self.logger.warning(
+                f"Lot tính được {raw_lot:.4f} < min {self.min_lot} — "
+                f"dùng min_lot, risk thực tế ${min_lot_risk:.2f} "
+                f"({min_lot_risk/balance*100:.1f}%)"
+            )
+            lot = self.min_lot
+        else:
+            lot = min(self.max_lot, lot)
 
-        actual_risk = sl_ticks * tick_value * lot
+        if use_pip_override:
+            actual_risk = sl_dist * lot * pip_override
+        else:
+            actual_risk = sl_ticks * tick_value * lot
         actual_pct = (actual_risk / balance) * 100
+
+        # ── Hard max_sl_usd cap (v5.28) ───────────────────────────────────────
+        # Đảm bảo SL risk không vượt max_sl_usd (ví dụ $10 cho BTCUSD)
+        max_sl_usd = RISK_CONFIG.get("max_sl_usd")
+        if max_sl_usd and actual_risk > max_sl_usd:
+            # Thử giảm lot để fit trong budget
+            if use_pip_override:
+                lot_capped_raw = max_sl_usd / (sl_dist * pip_override) if (sl_dist * pip_override) > 0 else 0
+            else:
+                lot_capped_raw = (max_sl_usd / (sl_ticks * tick_value)) if (sl_ticks * tick_value) > 0 else 0
+            lot_capped = (math.floor(lot_capped_raw / volume_step) * volume_step
+                          if volume_step > 0 else round(lot_capped_raw, 2))
+            if lot_capped < self.min_lot:
+                return self._bad(
+                    f"SL risk ${actual_risk:.2f} > max ${max_sl_usd:.2f} — "
+                    f"lot cần {lot_capped:.4f} < min_lot={self.min_lot} — từ chối lệnh"
+                )
+            self.logger.warning(
+                f"SL risk ${actual_risk:.2f} > max ${max_sl_usd:.2f} → cap lot {lot:.2f}→{lot_capped:.2f}"
+            )
+            lot = lot_capped
+            if use_pip_override:
+                actual_risk = sl_dist * lot * pip_override
+            else:
+                actual_risk = sl_ticks * tick_value * lot
+            actual_pct = (actual_risk / balance) * 100
 
         self.logger.info(
             f"Lot: {lot:.2f} | Balance: ${balance:.2f} | "
@@ -171,8 +238,15 @@ class RiskManager:
 
         # Spread tối đa cho phép:
         # XAUUSD bình thường 20-50 pts, biến động 50-150.
-        # BTCUSD có spread rộng hơn nhiều (thường 1000-2500 pts).
-        max_spread = 2500 if SYMBOL == "BTCUSD" else 150
+        # USDJPY bình thường 2-5 pts = 20-50 points (spread tính bằng points 0.001)
+        # BTCUSD bình thường $5-30 = 500-3000 pts (point=0.01), max $50 = 5000 pts
+        # Root cause v5.20: BTCUSD spread 1260 pts (=$12.60) bị block vì max=150 → không vào lệnh
+        if SYMBOL == "USDJPY":
+            max_spread = 50
+        elif SYMBOL == "BTCUSD":
+            max_spread = 5000
+        else:
+            max_spread = 150
         
         if spread > max_spread:
             return PreTradeCheck(
@@ -186,6 +260,14 @@ class RiskManager:
         )
         return PreTradeCheck(True, "", spread, open_count)
 
+    # ─── KIỂM TRA THỊ TRƯỜNG (PUBLIC) ────────────────────────────────────────
+
+    def is_market_open(self) -> bool:
+        """Kiểm tra thị trường có đang mở cửa / trong phiên không (public)."""
+        if not self.session_filter:
+            return True
+        return self._is_in_session()
+
     # ─── LỌC PHIÊN GIAO DỊCH ─────────────────────────────────────────────────
 
     def _is_in_session(self) -> bool:
@@ -196,9 +278,9 @@ class RiskManager:
         now_utc = datetime.now(timezone.utc)
         current_hour = now_utc.hour
 
-        # Bỏ qua cuối tuần (Sat=5, Sun=6)
+        # Bỏ qua cuối tuần — cả XAUUSD và USDJPY đều đóng cửa T7/CN
         if now_utc.weekday() >= 5:
-            self.logger.debug("Cuối tuần — không giao dịch.")
+            self.logger.debug(f"Cuối tuần — không giao dịch ({SYMBOL} đóng cửa).")
             return False
 
         for session in self.sessions:
